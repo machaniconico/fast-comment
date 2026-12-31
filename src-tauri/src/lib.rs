@@ -21,10 +21,16 @@ pub mod backup;
 pub mod bus;
 pub mod chatlog;
 pub mod config;
+extern crate zip_current as zip;
+pub mod config_preview;
+#[cfg(debug_assertions)]
+pub mod acceptance;
 pub mod keyword_effects;
 pub mod listeners;
 pub mod live_fanout;
 pub mod model;
+mod live2d;
+pub mod mascot;
 pub mod poll;
 mod poll_control;
 mod poll_control_youtube;
@@ -95,20 +101,30 @@ use crate::sources::SourceManager;
 use crate::stats::{spawn_stats_aggregator, StatsSnapshot, TimerSnapshot, YoutubeMetadataUpdate};
 use crate::tts::{
     bouyomi, voicevox,
+    seika_launcher::{Intent, Request as SeikaRequest, SeikaLauncher},
+    voicevox_launcher::VoicevoxLauncher,
     worker::{run_tts_worker, TtsShared},
     TtsBackend, TtsDispatcher, TtsNoticePayload, TtsQueueStatePayload,
 };
 use crate::update::{check_for_update, open_url};
+use mascot::commands::{mascot_set_enabled, mascot_set_visible, mascot_snapshot, mascot_window_action};
 
 
 /// アプリ全体で共有する実行時状態。
 pub struct AppState {
+    seika_launcher: Arc<SeikaLauncher>,
+    voicevox_launcher: Arc<VoicevoxLauncher>,
     integrations: integrations::Integrations<integrations::KeyringSecretStore>,
     api_feed: api::ApiFeed,
     api_rate_limit: Arc<api::RateLimit>,
     webhook: webhook::WebhookRuntime<integrations::KeyringSecretStore, webhook::ReqwestSender>,
     /// 現在の設定。
     config: Mutex<AppConfig>,
+    preview: Mutex<config_preview::PreviewState>,
+    runtime: Mutex<AppConfig>,
+    preview_app: AppHandle,
+    preview_owner: AtomicU64,
+    stats_settings_tx: watch::Sender<(Vec<ChannelConfig>, config::GoalsConfig)>,
     /// メイン画面からの通知取得を待つ起動時ロード結果。
     startup_config_outcome: Mutex<Option<ConfigLoadOutcome>>,
     startup_restore_failed: std::sync::atomic::AtomicBool,
@@ -179,6 +195,8 @@ pub struct AppState {
     x_post_auth: Arc<XPostAuth<KeyringTokenStore>>,
     /// 参加型配信の参加者一覧。
     participants: Mutex<Vec<Participant>>,
+    // 1 スロット。名簿変更だけ世代を進め、設定変更・再送では UI に emit しない。
+    participation_dirty: watch::Sender<u64>,
     /// YouTube の投稿・モデレーション・公式投票で共有する OAuth 状態。
     youtube_auth: Arc<YoutubeAuth>,
     /// Twitchモデレーション用OAuth状態。access tokenはメモリのみ。
@@ -523,10 +541,10 @@ async fn set_listener_voice(
     state: State<'_, AppState>,
     platform: String,
     author_id: String,
-    voice: Option<listeners::TtsVoiceOverride>,
+    voice: Option<listeners::TtsVoicePatch>,
 ) -> Result<listeners::ListenerRecord, String> {
     state.ensure_restore_writable("listeners.json")?;
-    let record = state.listeners.set_voice(&platform, &author_id, voice);
+    let record = state.listeners.set_voice_fields(&platform, &author_id, voice);
     if let Err(e) = app.emit("listener-updated", &record) {
         tracing::warn!("listener-updated emit 失敗: {e}");
     }
@@ -770,6 +788,28 @@ impl AppState {
     }
 }
 
+fn seika_request(app: &AppHandle, intent: Intent) -> SeikaRequest {
+    let launcher = app.state::<AppState>().seika_launcher.clone();
+    let app = app.clone();
+    SeikaRequest::new(launcher, intent, move |expected, scope| {
+        let state = app.state::<AppState>();
+        let saved = state.config.lock().unwrap();
+        expected.is_current(&saved, scope)
+    })
+}
+
+fn schedule_seika(app: &AppHandle, intent: Option<Intent>) {
+    let Some(intent) = intent else { return };
+    let request = seika_request(app, intent);
+    let cancel = app.state::<AppState>().app_cancel.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        request
+            .background(&cancel, |hint| emit_tts_notice(&app, "warn", hint))
+            .await;
+    });
+}
+
 fn emit_tts_notice(app: &AppHandle, level: &'static str, message: String) {
     let payload = TtsNoticePayload { level, message };
     if let Err(e) = app.emit("tts-notice", payload) {
@@ -787,7 +827,7 @@ fn try_enqueue_tts_message(
     queue: &TtsShared,
     msg: ChatMessage,
 ) {
-    enqueue_tts_inner(sink, config, queue, msg, false);
+    enqueue_tts_inner(sink, config, queue, msg, false, None);
 }
 
 /// `skip_when_backend_none` は実績の読み上げ用。バックエンドの確認を投入と同じ設定ロック内で行い、
@@ -798,6 +838,7 @@ fn enqueue_tts_inner(
     queue: &TtsShared,
     mut msg: ChatMessage,
     skip_when_backend_none: bool,
+    reaction: Option<mascot::MascotReaction>,
 ) {
     if !listeners::allows_tts(&msg) {
         return;
@@ -806,7 +847,9 @@ fn enqueue_tts_inner(
     // UI への通知はロックを放してから出す。
     let result = {
         let config = config.lock().unwrap();
-        if skip_when_backend_none && config.tts.backend == TtsBackendKind::None {
+        if !config.tts.enabled
+            || skip_when_backend_none && config.tts.backend == TtsBackendKind::None
+        {
             return;
         }
         let overrides = tts::origin_overrides(&config, &msg);
@@ -815,7 +858,7 @@ fn enqueue_tts_inner(
         }
         msg.route.channel_tts_voice = overrides.and_then(|o| o.tts_voice.clone());
         let max_pending = config.tts.options.queue.max_pending as usize;
-        queue.enqueue_silent(msg, max_pending)
+        queue.enqueue_silent_with_reaction(msg, max_pending, reaction)
     };
     queue.after_enqueue(sink, &result);
 }
@@ -827,7 +870,7 @@ fn try_enqueue_achievement_tts(
     queue: &TtsShared,
     msg: ChatMessage,
 ) {
-    enqueue_tts_inner(sink, config, queue, msg, true);
+    enqueue_tts_inner(sink, config, queue, msg, true, None);
 }
 
 /// 読み上げ OFF の枠の未読み上げコメントを捨てる。設定ロック中(保存の直後)に呼び、
@@ -934,7 +977,15 @@ impl api::AppOps for TauriAppOps {
 
 impl AppState {
     fn commit_config(&self, current: &mut AppConfig, next: AppConfig) -> Result<u64, ConfigCommitError> {
-        commit_config(&self.config_dir, &self.config_revision, &self.config_tx, current, next, None)
+        self.commit_scoped(current, next, "partial", None, None)
+    }
+
+    fn commit_scoped(&self, current: &mut AppConfig, next: AppConfig, scope: &'static str,
+        base: Option<u64>, barrier: Option<config_preview::Barrier>) -> Result<u64, ConfigCommitError> {
+        let old = current.clone();
+        let revision = commit_config(&self.config_dir, &self.config_revision, &self.config_tx, current, next, base)?;
+        self.after_commit(&old, current, revision, scope, barrier);
+        Ok(revision)
     }
 
     fn save_poll_preferences(&self, change: PreferenceChange<'_>) -> Result<(), PollError> {
@@ -984,6 +1035,10 @@ struct OAuthClientSaved {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assistant_seika_password_configured: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_sync: Option<serde_json::Value>,
     config: AppConfig,
     revision: u64,
 }
@@ -1006,10 +1061,13 @@ fn export_config(
 
 /// 現在の設定と、その revision を取得する。
 #[tauri::command]
-fn get_config(state: State<'_, AppState>) -> Result<ConfigSnapshot, String> {
+fn get_config(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<ConfigSnapshot, String> {
     let config = state.config.lock().unwrap();
     Ok(ConfigSnapshot {
-        config: config.clone(),
+        preview_sync: (window.label()=="main").then(|| state.preview.lock().unwrap().sync()),
+        config: config.for_ui(),
+        assistant_seika_password_configured: (window.label() == "main")
+            .then(|| !config.credentials.assistant_seika_password.is_empty()),
         revision: state.config_revision.load(Ordering::SeqCst),
     })
 }
@@ -1037,17 +1095,8 @@ fn set_tts_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) {
 fn set_tts_paused_impl(app: &AppHandle, state: &AppState, paused: bool) {
     state.tts.set_paused(app, paused);
 
-    let tts_config = state.config.lock().unwrap().tts.clone();
-    if tts_config.backend == TtsBackendKind::Bouyomi {
-        let options = tts_config.options;
-        let backend = bouyomi::BouyomiBackend::new(
-            options.bouyomi_host,
-            options.bouyomi_port,
-            options.bouyomi_speed,
-            options.bouyomi_tone,
-            options.bouyomi_volume,
-            options.bouyomi_voice,
-        );
+    let targets = state.tts.pause_targets(&state.runtime.lock().unwrap(), paused);
+    for backend in targets {
         let app_for_notice = app.clone();
         tauri::async_runtime::spawn(async move {
             let result = if paused {
@@ -1100,6 +1149,15 @@ fn copy_text_to_clipboard(text: String) -> Result<(), String> {
 /// 任意テキストを TTS キューへ直接投入する。UI/OBS には流さない。
 #[tauri::command]
 fn tts_speak_text(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<(), String> {
+    enqueue_manual_text(&app, &state.runtime, &state.tts, text)
+}
+
+fn enqueue_manual_text(
+    sink: &dyn tts::TtsSink,
+    runtime: &Mutex<AppConfig>,
+    queue: &TtsShared,
+    text: String,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Ok(());
     }
@@ -1108,10 +1166,16 @@ fn tts_speak_text(app: AppHandle, state: State<'_, AppState>, text: String) -> R
         .map_err(|e| format!("現在時刻取得失敗: {e}"))?
         .as_millis();
     let timestamp_ms = i64::try_from(epoch_millis).unwrap_or(i64::MAX);
-    let msg = ChatMessage {
+    let msg = system_tts_message(format!("tts-text-{epoch_millis}"), text, timestamp_ms);
+    try_enqueue_tts_message(sink, runtime, queue, msg);
+    Ok(())
+}
+
+fn system_tts_message(id: String, text: String, timestamp_ms: i64) -> ChatMessage {
+    ChatMessage {
         listener: None,
         native_id: false,
-        id: format!("tts-text-{epoch_millis}"),
+        id,
         platform: Platform::Youtube,
         channel: "system".to_string(),
         author: Author {
@@ -1132,74 +1196,156 @@ fn tts_speak_text(app: AppHandle, state: State<'_, AppState>, text: String) -> R
         injected_test: false,
         route: Default::default(),
         sound: None,
-    };
-
-    try_enqueue_tts_message(&app, &state.config, &state.tts, msg);
-    Ok(())
+    }
 }
 
-/// 現在の TTS 設定で棒読みちゃんへ疎通テストの読み上げを送る。
+pub fn format_tts_test(options: &config::TtsOptions) -> String {
+    const TEST_TEXT: &str = "読み上げテストです";
+    let msg = system_tts_message(tts::TTS_TEST_MESSAGE_ID.into(), TEST_TEXT.into(), 0);
+    let text = TtsDispatcher::format_for_speech_with_options(options, &msg);
+    if !text.trim().is_empty() {
+        return text;
+    }
+
+    let mut fallback = options.clone();
+    fallback.dictionary.clear();
+    TtsDispatcher::format_for_speech_with_options(&fallback, &msg)
+}
+
+/// 入力中の接続先で話者一覧を取得する。設定と読み上げキューは変更しない。
 #[tauri::command]
-async fn test_tts(state: State<'_, AppState>) -> Result<String, String> {
+async fn probe_assistant_seika(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    url: serde_json::Value,
+    username: serde_json::Value,
+    password: Option<serde_json::Value>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    if window.label() != "main" {
+        return Err(tts::seika::error("invalidInput"));
+    }
+    let saved = state.config.lock().unwrap().clone();
+    tts::seika::probe(&saved, url, username, password).await
+}
+#[tauri::command]
+async fn probe_bouyomi(window: tauri::WebviewWindow, host: String, port: u16) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("forbidden".into());
+    }
+    probe_bouyomi_socket(&host, port).await
+}
+
+async fn probe_bouyomi_socket(host: &str, port: u16) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((host.trim(), port))).await {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err("棒読みちゃんに接続できません".into()),
+    }
+}
+
+#[tauri::command]
+async fn test_tts(
+    request: tauri::ipc::Request<'_>,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("forbidden".into());
+    }
+    let (host, port) = {
+        let cfg = state.runtime.lock().unwrap();
+        (cfg.tts.options.bouyomi_host.clone(), cfg.tts.options.bouyomi_port)
+    };
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err("invalidInput".into());
+    };
+    let status = run_tts_test(&app, &state.runtime, &state.tts, args).await?;
+    // デスクトップの従来の成功表示には送信先も付ける。
+    Ok(if status == BOUYOMI_TEST_SENT {
+        format!("棒読みちゃんへ送出しました ({host}:{port})")
+    } else { status })
+}
+const BOUYOMI_TEST_SENT: &str = "棒読みちゃんにテスト送信しました";
+
+async fn run_tts_test(
+    sink: &dyn tts::TtsSink,
+    runtime: &Mutex<AppConfig>,
+    queue: &TtsShared,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    if !args.is_object() {
+        return Err("invalidInput".into());
+    }
+    if args.get("backend").is_some() || args.get("character").is_some() {
+        use tts::queue::{PushResult, TestTarget};
+        let target = TestTarget {
+            backend: TtsBackendKind::engine(&args["backend"]).ok_or("invalidInput")?,
+            character: args.get("character").map(|v| {
+                serde_json::from_value(v.as_str().ok_or("invalidInput")?.into()).map_err(|_| "invalidInput")
+            }).transpose()?,
+        };
+        let cfg = runtime.lock().unwrap();
+        if !cfg.tts.enabled || cfg.tts.backend == TtsBackendKind::None {
+            return Err("読み上げが無効です".into());
+        }
+        if queue.snapshot().paused {
+            return Err("読み上げは一時停止中です".into());
+        }
+        if !target.available(cfg.tts.backend, &cfg.mascot) {
+            return Err("targetUnavailable".into());
+        }
+        let msg = system_tts_message(tts::TTS_TEST_MESSAGE_ID.into(), "読み上げテストです".into(), 0);
+        let result = queue.push_job(msg, cfg.tts.options.queue.max_pending as usize, None, Some(target));
+        drop(cfg);
+        return match result {
+            PushResult::Queued { .. } => {
+                queue.after_enqueue(sink, &result);
+                Ok("読み上げテストをキューに追加しました".into())
+            }
+            PushResult::RejectedPaused => Err("読み上げは一時停止中です".into()),
+            _ => Err("読み上げテストを追加できませんでした".into()),
+        };
+    }
     let tts = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = runtime.lock().unwrap();
         cfg.tts.clone()
     };
 
+    if !tts.enabled {
+        return Err("読み上げが無効です".into());
+    }
     let backend_kind = tts.backend;
-    let opt = tts.options;
+    let opt = &tts.options;
     match backend_kind {
+        TtsBackendKind::AssistantSeika => {
+            if queue.snapshot().paused {
+                return Err("読み上げは一時停止中です".into());
+            }
+            let msg = system_tts_message(
+                tts::TTS_TEST_MESSAGE_ID.into(),
+                "読み上げテストです".into(),
+                0,
+            );
+            if !matches!(
+                queue.enqueue(sink, msg, opt.queue.max_pending as usize),
+                tts::queue::PushResult::Queued { .. }
+            ) {
+                return Err("読み上げテストを追加できませんでした".into());
+            }
+            Ok("読み上げテストをキューに追加しました".into())
+        }
         TtsBackendKind::Bouyomi => {
             let host = opt.bouyomi_host.clone();
             let port = opt.bouyomi_port;
-            let path = opt.bouyomi_path.clone();
-            let elevated = opt.bouyomi_launch_elevated;
-            let launch_host = host.clone();
-            let launch_outcome = tauri::async_runtime::spawn_blocking(move || {
-                bouyomi::ensure_launched(path, launch_host, port, elevated)
-            })
-            .await
-            .map_err(|e| format!("棒読みちゃんの自動起動処理に失敗しました: {e}"))?;
-
-            if matches!(launch_outcome, bouyomi::LaunchOutcome::NeedsElevation) {
-                return Err(
-                    "棒読みちゃんの自動起動には管理者権限が必要です。棒読みちゃんを手動で管理者として起動するか、設定で「管理者として起動する」を有効化してください（有効化時はUAC確認が出ます）".to_string()
-                );
-            }
-
-            if let bouyomi::LaunchOutcome::Failed(e) = &launch_outcome {
-                return Err(format!(
-                    "棒読みちゃんの自動起動に失敗しました: {e}。BouyomiChan のパス/権限を確認してください"
-                ));
-            }
-
             if !wait_for_bouyomi_socket(&host, port).await {
                 return Err(format!(
                     "棒読みちゃんに接続できません: {host}:{port}。BouyomiChan のパス、起動状態、または『プログラム連携 → ソケット通信を許可』とポート設定を確認してください"
                 ));
             }
 
-            let backend = bouyomi::BouyomiBackend::new(
-                host.clone(),
-                port,
-                opt.bouyomi_speed,
-                opt.bouyomi_tone,
-                opt.bouyomi_volume,
-                opt.bouyomi_voice,
-            );
-
-            match backend.speak("読み上げテストです".to_string()).await {
-                Ok(()) => {
-                    let launch_note = if matches!(launch_outcome, bouyomi::LaunchOutcome::Launched)
-                    {
-                        " (自動起動しました)"
-                    } else {
-                        ""
-                    };
-                    Ok(format!(
-                        "棒読みちゃんへ送出しました ({host}:{port}){launch_note}"
-                    ))
-                }
+            let backend = TtsDispatcher::build_bouyomi(&tts);
+            match backend.speak(format_tts_test(opt)).await {
+                Ok(()) => Ok(BOUYOMI_TEST_SENT.into()),
                 Err(e) => {
                     if let Some(detail) = bouyomi::connect_error_detail(&e) {
                         Err(format!(
@@ -1230,8 +1376,10 @@ async fn test_tts(state: State<'_, AppState>) -> Result<String, String> {
 /// `url` が空ならエンジン種別の既定 URL を使う。
 #[tauri::command]
 async fn probe_tts_engine(
+    state: State<'_, AppState>,
     engine: VoicevoxEngineKind,
     url: String,
+    auto_launch: Option<bool>,
 ) -> Result<voicevox::TtsEngineProbe, String> {
     let url = match url.trim() {
         "" => match engine {
@@ -1241,10 +1389,18 @@ async fn probe_tts_engine(
         .to_string(),
         u => u.to_string(),
     };
-    voicevox::VoicevoxClient::new(&url)
-        .probe()
-        .await
-        .map_err(|e| format!("エンジンに接続できません ({url}): {e}"))
+    let client = voicevox::VoicevoxClient::new(&url);
+    let mut result = client.probe().await;
+    if result.is_err()
+        && auto_launch != Some(false)
+        && engine == VoicevoxEngineKind::Voicevox
+        && VoicevoxLauncher::is_loopback_url(&url)
+        && state.runtime.lock().unwrap().tts.options.voicevox_auto_launch
+    {
+        state.voicevox_launcher.ensure_running(&url).await;
+        result = client.probe().await;
+    }
+    result.map_err(|e| format!("エンジンに接続できません ({url}): {e}"))
 }
 
 /// 現在のコメントログ CSV を config dir 配下 `exports/` に書き出す。
@@ -1888,6 +2044,11 @@ fn parse_oauth_callback_port(value: serde_json::Value) -> Result<u16, &'static s
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateConfigOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assistant_seika_password_configured: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_barrier: Option<config_preview::Barrier>,
+    epoch: u64,
     warnings: Vec<String>,
     /// UI は `protectedOAuth` で読む(camelCase 変換では `protectedOauth` になる)。
     #[serde(rename = "protectedOAuth")]
@@ -1916,6 +2077,7 @@ fn parse_config_update(
     if base_revision.is_some_and(|base| base != revision) {
         return Err(CONFIG_CHANGED_ERROR.to_string());
     }
+    if new_config.pointer("/credentials/assistantSeikaPassword").is_some(){return Err("credentials.assistantSeikaPassword".into())}
     AppConfig::from_config_update(new_config)
 }
 
@@ -1924,12 +2086,33 @@ fn parse_config_update(
 /// チャンネル一覧の差分適用(追加/削除)も行う。
 #[tauri::command]
 async fn update_config(
+    assistant_seika_password: Option<serde_json::Value>,
+    window: tauri::WebviewWindow,
+    preview_barrier: Option<config_preview::Barrier>,
     app: AppHandle,
     state: State<'_, AppState>,
     new_config: serde_json::Value,
     base_revision: Option<u64>,
 ) -> Result<UpdateConfigOutcome, String> {
-    save_config_update(app, state, new_config, base_revision, false).await
+    if (assistant_seika_password.is_some() || preview_barrier.is_some())
+        && (window.label() != "main" || base_revision.is_none())
+    {
+        return Err("forbidden".into());
+    }
+    let mut outcome = save_config_update(
+        app,
+        state,
+        new_config,
+        base_revision,
+        false,
+        preview_barrier,
+        assistant_seika_password,
+    )
+    .await?;
+    if window.label() != "main" {
+        outcome.assistant_seika_password_configured = None;
+    }
+    Ok(outcome)
 }
 
 /// 書き出した設定(SPEC §8.1)を読み込む。資格情報と X の接続先は今の値のままにし、
@@ -1944,7 +2127,7 @@ async fn import_config(
     if window.label() != "main" {
         return Err(CONFIG_PORTABILITY_MAIN_ONLY.into());
     }
-    save_config_update(app, state, new_config, None, true).await
+    save_config_update(app, state, new_config, None, true, None, None).await
 }
 
 async fn save_config_update(
@@ -1953,6 +2136,8 @@ async fn save_config_update(
     new_config: serde_json::Value,
     base_revision: Option<u64>,
     imported: bool,
+    preview_barrier: Option<config_preview::Barrier>,
+    password:Option<serde_json::Value>,
 ) -> Result<UpdateConfigOutcome, String> {
     let write = state.config_write.lock().await;
     let mut new_config = if imported {
@@ -1964,6 +2149,11 @@ async fn save_config_update(
             new_config,
         )?
     };
+    if !imported {
+        let saved = state.config.lock().unwrap().clone();
+        tts::seika::set_password(&saved, &mut new_config, password)?;
+        config_preview::validate(&saved, &new_config)?;
+    }
     validate_x_post_template(&new_config.x_post.template)?;
     validate_obs_port(new_config.obs.port)?;
     let mut import_notices = Vec::new();
@@ -2010,6 +2200,9 @@ async fn save_config_update(
         x_source_config_changed,
         twitch_viewer_auth_changed,
         tts_purged,
+        mascot_pin_changed,
+        mascot_flip_changed,
+        seika_intent,
     ) = {
         let mut current = state.config.lock().unwrap();
         if imported {
@@ -2037,38 +2230,48 @@ async fn save_config_update(
                     != new_config.credentials.twitch_client_secret.trim(),
         );
 
+        let mascot_flip_changed = config::MascotId::ALL.map(|id| {
+            current.mascot.characters[id].flip_x != new_config.mascot.characters[id].flip_x
+        });
+        let mascot_pin_changed = config::MascotId::ALL.map(|id| {
+            current.mascot.characters[id].always_on_top != new_config.mascot.characters[id].always_on_top
+        });
+
         // ディスクとメモリの確定を揃え、その間に別の設定保存を挟まない。
         // 画面の全体保存は読込時の revision を送り、別経路の書込後なら拒否する。
-        let revision = commit_config(
-            &state.config_dir,
-            &state.config_revision,
-            &state.config_tx,
-            &mut current,
-            new_config.clone(),
-            base_revision,
-        )
-        .map_err(|e| e.to_string())?;
+        if let Some(token) = preview_barrier {
+            state.preview.lock().unwrap().check(token)?;
+        }
+        let seika_intent = Intent::after_save(&current, &new_config, imported);
+        let revision = state.commit_scoped(&mut current, new_config.clone(),
+            if imported { "import" } else { "save" }, base_revision, preview_barrier)
+            .map_err(|e| e.to_string())?;
         let purged = purge_disabled_channel_tts(&current, &state.tts);
-        (revision, changes.0, changes.1, changes.2, changes.3, purged)
+        (revision, changes.0, changes.1, changes.2, changes.3, purged, mascot_pin_changed, mascot_flip_changed, seika_intent)
     };
+    schedule_seika(&app, seika_intent);
     if tts_purged {
         state.tts.emit_queue_state(&app);
     }
 
-    // moderation 反映。
-    state
-        .moderator
-        .lock()
-        .unwrap()
-        .update_config(&new_config.moderation);
+    if imported {
+        let payload = state.preview.lock().unwrap().danmaku();
+        let _ = app.emit_to("danmaku", "danmaku:settings", payload);
+    }
 
     // OBS ポート反映。保存を確定できたので、旧サーバを止めて新ポートのサーバへ切り替える。
     if let Some(pending) = pending_obs_server {
         switch_obs_server(&state.obs_server, pending);
     }
+    let mut warnings = Vec::from_iter(obs_port_warning);
+    let effective = state.runtime.lock().unwrap().clone();
+    if let Err(error) = mascot::window::apply_commit(
+        &app, &effective, mascot_pin_changed, mascot_flip_changed,
+    ).await {
+        warnings.push(format!("マスコットへの設定反映に失敗しました: {error}"));
+    }
     drop(write);
 
-    let mut warnings = Vec::from_iter(obs_port_warning);
     if let Some(w) = configure_chatlog_nonfatal(&state.chatlog, new_config.log.clone()).await {
         warnings.push(w);
     }
@@ -2103,11 +2306,22 @@ async fn save_config_update(
         ensure_bouyomi_launched_and_emit_notice(app.clone(), path, host, port, elevated).await;
     }
 
+    let epoch = {
+        let mut preview = state.preview.lock().unwrap();
+        if preview_barrier.is_some_and(|b| b.epoch == preview.epoch && b.seq == preview.seq) {
+            preview.warnings.clone_from(&warnings);
+        }
+        preview.epoch
+    };
     Ok(UpdateConfigOutcome {
+        preview_barrier, epoch,
         warnings,
         protected_oauth,
         revision,
-        config: new_config,
+        assistant_seika_password_configured: Some(
+            !new_config.credentials.assistant_seika_password.is_empty(),
+        ),
+        config: new_config.for_ui(),
     })
 }
 
@@ -2191,7 +2405,7 @@ fn update_moderation(
     let revision = state
         .commit_config(&mut current, next)
         .map_err(|_| "モデレーション規則を保存できませんでした".to_string())?;
-    state.moderator.lock().unwrap().update_config(&moderation);
+
     Ok(ConfigCommit::new(Some(revision), ModerationSaved { moderation }))
 }
 
@@ -2316,7 +2530,7 @@ async fn save_tts_dictionary(
     let _write = state.config_write.lock().await;
     let mut current = state.config.lock().unwrap();
     commit_tts_dictionary(&mut current, parsed, mode, |current, next| {
-        state.commit_config(current, next)
+        state.commit_scoped(current, next, "dictionary", None, None)
     })
 }
 
@@ -2511,6 +2725,7 @@ async fn set_channel_overrides(
     let _write = state.config_write.lock().await;
     let (commit, purged) = {
         let mut cfg = state.config.lock().unwrap();
+        let old = cfg.clone();
         let revision = commit_channel_overrides(
             &state.config_dir,
             &state.config_revision,
@@ -2521,6 +2736,7 @@ async fn set_channel_overrides(
             base_revision,
         )
         .map_err(|e| e.to_string())?;
+        state.after_commit(&old, &cfg, revision, "channels", None);
         (channels_commit(&cfg, revision), purge_disabled_channel_tts(&cfg, &state.tts))
     };
     if purged {
@@ -2605,8 +2821,14 @@ fn settle_x_post_mode(
 
 /// 保存の後に棒読みちゃんを起動するか。取り込みでは起動しない
 /// (ファイルを読み込んだだけで外部プログラムを起動させない)。
+fn launches_voicevox(config: &AppConfig) -> bool {
+    config.active_engine(TtsBackendKind::Voicevox)
+        && config.tts.options.voicevox_engine == VoicevoxEngineKind::Voicevox
+        && config.tts.options.voicevox_auto_launch
+}
+
 fn launches_bouyomi_after_save(saved: &AppConfig, imported: bool) -> bool {
-    !imported && saved.tts.backend == config::TtsBackendKind::Bouyomi
+    !imported && saved.active_engine(TtsBackendKind::Bouyomi)
 }
 
 async fn validate_x_post_mode(state: &AppState, new_config: &AppConfig) -> Result<(), String> {
@@ -2979,6 +3201,7 @@ fn validate_obs_port(port: u16) -> Result<(), String> {
 fn preview_x_post(template: String) -> Result<autopost::Rendered, autopost::XPostError> {
     let now = chrono::Local::now();
     let sample = LiveStream {
+        orientation: Default::default(),
         platform: Platform::Youtube,
         channel_identifier: "@example".into(),
         stream_id: "preview".into(),
@@ -3098,7 +3321,7 @@ fn control_timer_impl(
     action: api::TimerAction,
     duration_sec: Option<u32>,
 ) -> TimerSnapshot {
-    let cfg = state.config.lock().unwrap().timer.clone();
+    let cfg = state.runtime.lock().unwrap().timer.clone();
     let mut next = TimerSnapshot::default();
     state.timer_tx.send_modify(|current| {
         next = stats::next_timer_snapshot(
@@ -3399,6 +3622,14 @@ mod obs_url_tests {
     use super::obs_url;
 
     #[test]
+    fn participation_url_uses_bound_port_for_both_endpoints() {
+        assert_eq!(
+            obs_url(12345, Some("participation"), None).unwrap(),
+            "http://127.0.0.1:12345/?template=participation&ws=ws://127.0.0.1:12345/ws"
+        );
+    }
+
+    #[test]
     fn obs_url_accepts_custom_id() {
         let url = obs_url(11180, Some("custom:foo"), None).unwrap();
         assert!(url.contains("?template=custom:foo"), "{url}");
@@ -3422,6 +3653,52 @@ mod goal_skin_tests {
     }
 }
 
+impl AppState {
+    fn roster_changed(&self) {
+        self.participation_dirty.send_modify(|revision| *revision += 1);
+    }
+
+    fn refresh_participation(&self) {
+        self.participation_dirty.send_modify(|_| {});
+    }
+}
+
+#[tauri::command]
+fn publish_participation_state(state: State<'_, AppState>) {
+    state.refresh_participation();
+}
+
+async fn run_participation_publisher(
+    app: AppHandle,
+    mut dirty: watch::Receiver<u64>,
+    cancel: CancellationToken,
+) {
+    let mut emitted = 0;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = dirty.changed() => if result.is_err() { break; },
+        }
+        tokio::time::sleep(Duration::from_millis(bus::UI_BATCH_INTERVAL_MS)).await;
+        let state = app.state::<AppState>();
+        let ui = {
+            let cfg = state.runtime.lock().unwrap();
+            let roster = state.participants.lock().unwrap();
+            let revision = *dirty.borrow_and_update();
+            state.bus.publish_participation(bus::ParticipationObsSnapshot::project(
+                cfg.participation.enabled, &roster,
+            ));
+            (revision != emitted).then(|| {
+                emitted = revision;
+                roster.clone()
+            })
+        };
+        if let Some(roster) = ui {
+            emit_participants(&app, &roster);
+        }
+    }
+}
+
 /// 参加者一覧を取得する。
 #[tauri::command]
 fn get_participants(state: State<'_, AppState>) -> Vec<Participant> {
@@ -3430,24 +3707,23 @@ fn get_participants(state: State<'_, AppState>) -> Vec<Participant> {
 
 /// 未選出の先頭参加者を選出する。
 #[tauri::command]
-fn pick_next_participant(app: AppHandle, state: State<'_, AppState>) -> Option<Participant> {
-    let (picked, snapshot) = {
+fn pick_next_participant(state: State<'_, AppState>) -> Option<Participant> {
+    let picked = {
         let mut participants = state.participants.lock().unwrap();
         let Some(index) = participants.iter().position(|p| !p.picked) else {
             return None;
         };
         participants[index].picked = true;
-        let picked = participants[index].clone();
-        (picked, participants.clone())
+        state.roster_changed();
+        participants[index].clone()
     };
-    emit_participants(&app, &snapshot);
     Some(picked)
 }
 
 /// 未選出の参加者から疑似ランダムに1人を選出する。
 #[tauri::command]
-fn pick_random_participant(app: AppHandle, state: State<'_, AppState>) -> Option<Participant> {
-    let (picked, snapshot) = {
+fn pick_random_participant(state: State<'_, AppState>) -> Option<Participant> {
+    let picked = {
         let mut participants = state.participants.lock().unwrap();
         let unpicked: Vec<usize> = participants
             .iter()
@@ -3463,38 +3739,35 @@ fn pick_random_participant(app: AppHandle, state: State<'_, AppState>) -> Option
             .unwrap_or(0);
         let index = unpicked[(nanos % (unpicked.len() as u128)) as usize];
         participants[index].picked = true;
-        let picked = participants[index].clone();
-        (picked, participants.clone())
+        state.roster_changed();
+        participants[index].clone()
     };
-    emit_participants(&app, &snapshot);
     Some(picked)
 }
 
 /// 指定した参加者を削除する。
 #[tauri::command]
 fn remove_participant(
-    app: AppHandle,
     state: State<'_, AppState>,
     platform: String,
     user_id: String,
 ) {
-    let snapshot = {
-        let mut participants = state.participants.lock().unwrap();
-        participants.retain(|p| !(p.platform == platform && p.user_id == user_id));
-        participants.clone()
-    };
-    emit_participants(&app, &snapshot);
+    let mut participants = state.participants.lock().unwrap();
+    let before = participants.len();
+    participants.retain(|p| !(p.platform == platform && p.user_id == user_id));
+    if participants.len() != before {
+        state.roster_changed();
+    }
 }
 
 /// 参加者一覧を全消去する。
 #[tauri::command]
-fn clear_participants(app: AppHandle, state: State<'_, AppState>) {
-    let snapshot = {
-        let mut participants = state.participants.lock().unwrap();
+fn clear_participants(state: State<'_, AppState>) {
+    let mut participants = state.participants.lock().unwrap();
+    if !participants.is_empty() {
         participants.clear();
-        participants.clone()
-    };
-    emit_participants(&app, &snapshot);
+        state.roster_changed();
+    }
 }
 
 /// 配信前確認用の合成コメントを通常の Source → pipeline 経路へ注入する。
@@ -3573,11 +3846,19 @@ fn emit_participants(app: &AppHandle, participants: &[Participant]) {
     }
 }
 
-fn register_participant_if_needed(app: &AppHandle, state: &AppState, msg: &ChatMessage) {
-    let participation = {
-        let cfg = state.config.lock().unwrap();
-        cfg.participation.clone()
-    };
+fn participant_from_chat(msg: &ChatMessage) -> Participant {
+    Participant {
+        platform: participant_platform(msg.platform).into(),
+        user_id: msg.author.id.clone(),
+        name: msg.author.name.clone(),
+        shared_anonymous: achievements::engine::is_shared_anonymous(msg),
+        picked: false,
+    }
+}
+
+fn register_participant_if_needed(state: &AppState, msg: &ChatMessage) {
+    let cfg = state.runtime.lock().unwrap();
+    let participation = &cfg.participation;
     if !participation.enabled {
         return;
     }
@@ -3585,30 +3866,19 @@ fn register_participant_if_needed(app: &AppHandle, state: &AppState, msg: &ChatM
         return;
     }
 
-    let platform = participant_platform(msg.platform).to_string();
-    let user_id = msg.author.id.clone();
-    let name = msg.author.name.clone();
-
-    let snapshot = {
-        let mut participants = state.participants.lock().unwrap();
-        if participants
-            .iter()
-            .any(|p| p.platform == platform && p.user_id == user_id)
-        {
-            return;
-        }
-        if participation.max != 0 && participants.len() >= participation.max as usize {
-            return;
-        }
-        participants.push(Participant {
-            platform,
-            user_id,
-            name,
-            picked: false,
-        });
-        participants.clone()
-    };
-    emit_participants(app, &snapshot);
+    let participant = participant_from_chat(msg);
+    let mut participants = state.participants.lock().unwrap();
+    if participants
+        .iter()
+        .any(|p| p.platform == participant.platform && p.user_id == participant.user_id)
+    {
+        return;
+    }
+    if participation.max != 0 && participants.len() >= participation.max as usize {
+        return;
+    }
+    participants.push(participant);
+    state.roster_changed();
 }
 
 fn local_api_status_json(state: &AppState, status: integrations::LocalApiStatus) -> serde_json::Value {
@@ -3828,7 +4098,7 @@ fn spawn_achievement_tts_forwarder(
                                 .is_some_and(|record| record.tts_muted)
                         });
                         if let Some(message) = message {
-                            try_enqueue_achievement_tts(&app, &state.config, &state.tts, message);
+                            try_enqueue_achievement_tts(&app, &state.runtime, &state.tts, message);
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -4198,7 +4468,10 @@ fn spawn_pipeline(app: AppHandle, cancel: CancellationToken) {
                     state.listeners.observe(&mut msg);
                     let verdict = state.moderator.lock().unwrap().judge(&msg);
                     stamp_message_sound(&state, &mut msg, &verdict);
-                    let log_config = state.config.lock().unwrap().log.clone();
+                    let (log_config, mode) = {
+                        let cfg = state.runtime.lock().unwrap();
+                        (cfg.log.clone(), cfg.mascot.reaction_mode)
+                    };
                     if log_config.enabled && (!matches!(verdict, Verdict::Hide) || log_config.include_hidden) {
                         state.chatlog.try_send(msg.clone(), matches!(verdict, Verdict::Hide));
                     }
@@ -4215,11 +4488,12 @@ fn spawn_pipeline(app: AppHandle, cancel: CancellationToken) {
                         Verdict::Show => {}
                     }
 
-                    register_participant_if_needed(&app, &state, &msg);
+                    let reaction = state.tts.comment_reaction_at_arrival(mode, &msg, &verdict);
+                    register_participant_if_needed(&state, &msg);
                     state.poll.record(&msg, &verdict);
 
                     // 同期 I/O やネットワーク待ちをせず、有界キューに投入する。
-                    try_enqueue_tts_message(&app, &state.config, &state.tts, msg.clone());
+                    enqueue_tts_inner(&app, &state.runtime, &state.tts, msg.clone(), false, reaction);
 
                     let effects = keyword_effects_for(&state, &msg);
                     state.publish_achievement_event(AchievementEvent::Chat(msg));
@@ -4236,7 +4510,7 @@ fn spawn_pipeline(app: AppHandle, cancel: CancellationToken) {
 
 /// キーワードエフェクトを判定する(非表示判定の後に呼ぶ)。
 fn keyword_effects_for(state: &AppState, msg: &ChatMessage) -> Vec<keyword_effects::EffectTriggered> {
-    let cfg = state.config.lock().unwrap();
+    let cfg = state.runtime.lock().unwrap();
     if !cfg.effects.enabled {
         return Vec::new();
     }
@@ -4262,12 +4536,12 @@ fn test_keyword_effect(
 
 /// 効果音を判定して `msg.sound` に入れる。設定と実績のレート表は必要な時だけ読む。
 fn stamp_message_sound(state: &AppState, msg: &mut ChatMessage, verdict: &Verdict) {
-    if !state.config.lock().unwrap().sound_effects.enabled {
+    if !state.runtime.lock().unwrap().sound_effects.enabled {
         return;
     }
     // 効果音の索引は config のロックの外で読む(バックアップの読み取りと待ち合わせない)。
     let known = state.sounds.known_ids();
-    let cfg = state.config.lock().unwrap();
+    let cfg = state.runtime.lock().unwrap();
     if !cfg.sound_effects.enabled {
         return;
     }
@@ -4311,12 +4585,15 @@ fn spawn_tts_worker(app: AppHandle, cancel: CancellationToken) {
     let config_app = app.clone();
     let config_fn = move || {
         let state = config_app.state::<AppState>();
-        let cfg = state.config.lock().unwrap().tts.clone();
-        cfg
+        let saved = state.config.lock().unwrap();
+        let intent = Intent::saved(&saved);
+        let snapshot = tts::worker::WorkerSnapshot::from(&*state.runtime.lock().unwrap());
+        drop(saved);
+        snapshot.with_launch(intent.map(|i| seika_request(&config_app, i)))
     };
-    let dispatcher = TtsDispatcher::new(config_fn());
+    let dispatcher = TtsDispatcher::new(app.state::<AppState>().runtime.lock().unwrap().tts.clone());
     tauri::async_runtime::spawn(run_tts_worker(
-        shared, Arc::new(app), dispatcher, config_fn, cancel,
+        shared, Arc::new(app), dispatcher, config_fn, tts::uniform_index, cancel,
     ));
 }
 
@@ -4399,9 +4676,21 @@ pub fn run() {
         tauri::async_runtime::spawn(async move { show_main_window(&app) });
     }));
     builder
+        .register_uri_scheme_protocol("live2d", |ctx, request| {
+            let app = ctx.app_handle();
+            let dev = app.config().build.dev_url.as_ref()
+                .filter(|_| cfg!(debug_assertions))
+                .map(|url| url.origin().ascii_serialization());
+            live2d::protocol::serve(live2d::root(app).ok().as_deref(), request, dev.as_deref())
+        })
         .plugin(tauri_plugin_shell::init())
         // 自動更新後の relaunch() 用。
         .plugin(tauri_plugin_process::init())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                config_preview::attach_owner(webview.window());
+            }
+        })
         .setup(|app| {
             // 自動更新(SPEC「自動更新」)。確認・DL・インストールは UI から
             // plugin-updater の JS API で呼ぶ。登録失敗は致命にしない。
@@ -4433,20 +4722,24 @@ pub fn run() {
                 // 復元の通知を使う。設定破損時の退避処理は起動しない。
                 (AppConfig::load_read_only(&config_dir), ConfigLoadOutcome::Loaded)
             } else {
-                AppConfig::load_or_preserve(&config_dir)
+                AppConfig::load_with_outcome(&config_dir)
             };
+
+            mascot::window::initialize(&handle, &config);
 
             let obs_port = config.obs.port;
 
             // 内部 source broadcast(Source → パイプライン)。
             let (source_tx, _source_rx) = broadcast::channel::<ChatMessage>(sources::SOURCE_CAPACITY);
 
-            let tts = Arc::new(TtsShared::default());
+            let frames = handle.state::<Arc<mascot::frame::Frames>>().inner().clone();
+            let tts = Arc::new(TtsShared::with_mascot_router(frames));
 
             // Goals stats 用 channel。
             let (stats_tx, stats_rx) = watch::channel::<StatsSnapshot>(StatsSnapshot::default());
             let (timer_tx, _timer_rx) = watch::channel::<TimerSnapshot>(TimerSnapshot::default());
-            let (config_tx, config_rx) = watch::channel::<AppConfig>(config.clone());
+            let (stats_settings_tx, config_rx) = watch::channel((config.channels.clone(), config.goals.clone()));
+            let (config_tx, _) = watch::channel::<AppConfig>(config.clone());
             let (metadata_tx, metadata_rx) = mpsc::channel::<YoutubeMetadataUpdate>(64);
             let (reaction_tx, reaction_rx) = mpsc::channel::<Vec<YoutubeReaction>>(64);
             let (mod_tx, mod_rx) = mpsc::channel::<ModerationEvent>(1024);
@@ -4498,6 +4791,11 @@ pub fn run() {
                 },
             ));
             let bus = Bus::new(obs_port, stats_tx.clone(), timer_tx.clone()).with_poll(poll.sender());
+
+            bus.publish_participation(bus::ParticipationObsSnapshot::project(
+                config.participation.enabled, &[],
+            ));
+            let (participation_dirty, participation_rx) = watch::channel(0);
 
             // モデレータ。
             let moderator = Moderator::new(&config.moderation);
@@ -4584,6 +4882,8 @@ pub fn run() {
                         ))
                     });
                     let state = AppState {
+                        seika_launcher: Arc::default(),
+                        voicevox_launcher: Arc::default(),
                         webhook,
                         integrations,
                         api_feed,
@@ -4596,6 +4896,11 @@ pub fn run() {
                         sound_gate: Mutex::new(sound_effects::SoundGate::default()),
                         keyword_effects: Mutex::new(keyword_effects::KeywordEffects::default()),
                         config: Mutex::new(config.clone()),
+                        runtime: Mutex::new(config.clone()),
+                        preview: Mutex::default(),
+                        preview_app: handle.clone(),
+                        preview_owner: AtomicU64::new(0),
+                        stats_settings_tx,
                         startup_config_outcome: Mutex::new(Some(load_outcome)),
                         startup_restore_failed: startup_restore_failed.into(),
                         restore_failed_at_startup: startup_restore_failed,
@@ -4634,6 +4939,7 @@ pub fn run() {
                         twitcasting_auth: twitcasting_auth.clone(),
                         twitcasting_api,
                         participants: Mutex::new(Vec::new()),
+                        participation_dirty,
                         youtube_auth,
                         twitch_auth,
                     };
@@ -4646,6 +4952,12 @@ pub fn run() {
                     }
                 },
             );
+            if let Some(main) = handle.get_webview_window("main") {
+                config_preview::attach_owner(main.as_ref().window());
+            }
+            tauri::async_runtime::spawn(run_participation_publisher(
+                handle.clone(), participation_rx, app_cancel.clone(),
+            ));
             let (autopost_live_tx, autopost_live_rx) = mpsc::channel(64);
             let (achievement_live_tx, achievement_live_rx) = mpsc::channel(64);
             let fanout_cancel = app_cancel.clone();
@@ -4696,7 +5008,17 @@ pub fn run() {
                 }
             });
 
-            if config.tts.backend == config::TtsBackendKind::Bouyomi {
+            if launches_voicevox(&config)
+            {
+                let launcher = handle.state::<AppState>().voicevox_launcher.clone();
+                let url = config.tts.options.voicevox_url.clone();
+                tauri::async_runtime::spawn(async move {
+                    launcher.ensure_running(&url).await;
+                });
+            }
+
+            schedule_seika(&handle, Intent::saved(&config));
+            if config.active_engine(TtsBackendKind::Bouyomi) {
                 let path = config.tts.options.bouyomi_path.trim().to_string();
                 let host = config.tts.options.bouyomi_host.clone();
                 let port = config.tts.options.bouyomi_port;
@@ -4783,6 +5105,7 @@ pub fn run() {
 
             // moderation + TTS パイプライン起動。
             tauri::async_runtime::spawn(poll.run(app_cancel.clone()));
+            mascot::frame::spawn(handle.clone(), app_cancel.clone());
             spawn_pipeline(handle.clone(), app_cancel.clone());
             spawn_webhook_forwarder(handle.clone(), app_cancel.clone());
 
@@ -4799,7 +5122,22 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(mascot::guard(tauri::generate_handler![
+            config_preview::preview_config,
+            config_preview::set_tts_master_volume,
+            config_preview::clear_config_preview,
+            config_preview::get_danmaku_preview,
+            live2d::commands::live2d_status,
+            live2d::commands::live2d_install_sdk,
+            live2d::commands::live2d_import_model,
+            live2d::commands::live2d_select_model,
+            live2d::commands::live2d_delete_model,
+            live2d::commands::live2d_active_model,
+            mascot_set_enabled,
+            mascot_set_visible,
+            mascot_snapshot,
+            mascot_window_action,
+            mascot::frame::mascot_tts_playback,
             list_backups,
             get_last_auto_backup_failure,
             create_backup_now,
@@ -4847,7 +5185,9 @@ pub fn run() {
             tts_speak_text,
             copy_text_to_clipboard,
             test_tts,
+            probe_bouyomi,
             probe_tts_engine,
+            probe_assistant_seika,
             export_comments_csv,
             send_chat_message,
             get_youtube_oauth_status,
@@ -4896,6 +5236,7 @@ pub fn run() {
             remove_custom_sound,
             get_goal_skin_info,
             get_participants,
+            publish_participation_state,
             pick_next_participant,
             pick_random_participant,
             remove_participant,
@@ -4920,13 +5261,24 @@ pub fn run() {
             cancel_x_post_login,
             disconnect_x_post,
             send_x_test_post,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("Tauri アプリの起動に失敗しました")
         .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = &event
+            {
+                if label == "main" {
+                    mascot::window::main_destroyed(app);
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = app.state::<AppState>();
                 state.app_cancel.cancel();
+                state.voicevox_launcher.stop();
                 if let Err(e) = tauri::async_runtime::block_on(state.chatlog.shutdown()) {
                     tracing::error!("終了時のコメントログ保存失敗: {e}");
                 }
@@ -5049,7 +5401,7 @@ mod tests {
         struct Sink;
         impl tts::TtsSink for Sink {
             fn audio(&self, _: String) {}
-            fn web_speech(&self, _: tts::WebSpeechPayload) {}
+            fn web_speech(&self, _: tts::WebSpeechPayload) -> Result<(), String> { Ok(()) }
             fn cancel(&self) {}
             fn notice(&self, _: &'static str, _: String) {}
             fn queue_state(&self, _: TtsQueueStatePayload) {}
@@ -5190,6 +5542,47 @@ mod followup_tests {
 
     // 取り込みでは、保存後に棒読みちゃんを起動しない(SPEC §8.1)。
     #[test]
+    fn seika_startup_assignment_and_save_edges() {
+        use config::{MascotId, TtsBackendKind::*};
+        let mut cfg = AppConfig::default();
+        cfg.tts.enabled = false;
+        cfg.tts.backend = Voicevox;
+        cfg.tts.options.voiceroid2_path = " editor.exe ".into();
+        assert!(Intent::saved(&cfg).is_none());
+        let mut next = cfg.clone();
+        next.mascot.characters[MascotId::Yukari].enabled = true;
+        assert!(Intent::saved(&next).is_some());
+        assert!(Intent::after_save(&cfg, &next, false).is_some());
+        assert!(Intent::after_save(&cfg, &next, true).is_none());
+        cfg = next.clone();
+        next.tts.enabled = true;
+        next.tts.options.voiceroid2_path = "editor.exe".into();
+        assert!(Intent::after_save(&cfg, &next, false).is_none());
+        next.tts.options.assistant_seika_path = "a.exe".into();
+        assert!(Intent::after_save(&cfg, &next, false).is_some());
+        assert!(Intent::after_save(&next, &cfg, false).is_none());
+        cfg = next.clone();
+        next.tts.options.assistant_seika_path = "b.exe".into();
+        assert!(Intent::after_save(&cfg, &next, false).is_some());
+        next.tts.backend = WebSpeech;
+        assert!(Intent::saved(&next).is_none());
+        next.mascot.characters[MascotId::Yukari].tts_backend = Some(AssistantSeika);
+        assert!(Intent::saved(&next).is_some());
+        next.tts.backend = config::TtsBackendKind::None;
+        assert!(Intent::saved(&next).is_none());
+        next.tts.backend = AssistantSeika;
+        for url in ["http://remote:7180", "bad", "https://localhost:7180"] {
+            next.tts.options.assistant_seika_url = url.into();
+            assert!(Intent::saved(&next).is_none());
+        }
+        next.tts.options.assistant_seika_url.clear();
+        assert!(Intent::saved(&next).is_some());
+        next.tts.options.assistant_seika_path.clear();
+        next.tts.options.voiceroid2_path = "  ".into();
+        assert!(Intent::saved(&next).is_none());
+    }
+
+    #[test]
     fn import_does_not_launch_bouyomi() {
         let mut saved = AppConfig::default();
         assert!(!launches_bouyomi_after_save(&saved, false));
@@ -5202,6 +5595,9 @@ mod followup_tests {
     #[test]
     fn oauth_review_update_config_outcome_uses_the_ui_key() {
         let outcome = UpdateConfigOutcome {
+            assistant_seika_password_configured: Some(false),
+            preview_barrier: None,
+            epoch: 0,
             warnings: vec!["w".into()],
             protected_oauth: vec![OAuthService::XPost, OAuthService::Twitcasting],
             revision: 7,
@@ -6077,6 +6473,51 @@ mod followup_tests {
     }
 
     #[test]
+    fn test_tts_fallback_truncates_after_style_conversion() {
+        for replacement in ["", " \t　"] {
+            for (zundamon_style, max_length, expected) in [
+                (true, 3, "読み上"),
+                (false, 3, "読み上"),
+                (true, 8, "読み上げテストな"),
+                (false, 8, "読み上げテストで"),
+            ] {
+                let options = config::TtsOptions {
+                    zundamon_style,
+                    max_length,
+                    dictionary: vec![config::TtsDictEntry {
+                        from: "読み上げテストです".into(),
+                        to: replacement.into(),
+                        regex: false,
+                    }],
+                    ..Default::default()
+                };
+                assert_eq!(format_tts_test(&options), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_tts_falls_back_when_dictionary_leaves_only_whitespace() {
+        for (zundamon_style, expected) in [
+            (false, "読み上げテストです"),
+            (true, "読み上げテストなのだ"),
+        ] {
+            for replacement in ["", " \t　"] {
+                let options = config::TtsOptions {
+                    zundamon_style,
+                    dictionary: vec![config::TtsDictEntry {
+                        from: "読み上げテストです".into(),
+                        to: replacement.into(),
+                        regex: false,
+                    }],
+                    ..Default::default()
+                };
+                assert_eq!(format_tts_test(&options), expected);
+            }
+        }
+    }
+
+    #[test]
     fn tts_dictionary_identical_replace_returns_a_revision_for_the_editor() {
         let (dir, revision, tx, mut current) = commit_parts();
         current.tts.options.dictionary.push(config::TtsDictEntry {
@@ -6256,7 +6697,7 @@ mod followup_tests {
             ("fnreset_listener_donation(", listeners, "state.listeners.reset_donation("),
             ("fnreset_all_listener_donations(", listeners, "state.listeners.reset_all_donations("),
             ("fnupdate_listener(", listeners, "state.listeners.update("),
-            ("fnset_listener_voice(", listeners, "state.listeners.set_voice("),
+            ("fnset_listener_voice(", listeners, "state.listeners.set_voice_fields("),
             ("fndelete_listener(", listener_and_progress, "state.listeners.delete("),
             (
                 "fncommit_achievements(",
@@ -6345,7 +6786,7 @@ mod followup_tests {
     struct NullSink;
     impl tts::TtsSink for NullSink {
         fn audio(&self, _: String) {}
-        fn web_speech(&self, _: tts::WebSpeechPayload) {}
+        fn web_speech(&self, _: tts::WebSpeechPayload) -> Result<(), String> { Ok(()) }
         fn cancel(&self) {}
         fn notice(&self, _: &'static str, _: String) {}
         fn queue_state(&self, _: TtsQueueStatePayload) {}
@@ -6489,7 +6930,7 @@ mod followup_tests {
         }
         impl tts::TtsSink for LockProbe<'_> {
             fn audio(&self, _: String) {}
-            fn web_speech(&self, _: tts::WebSpeechPayload) {}
+            fn web_speech(&self, _: tts::WebSpeechPayload) -> Result<(), String> { Ok(()) }
             fn cancel(&self) {}
             fn notice(&self, _: &'static str, _: String) {}
             fn queue_state(&self, _: TtsQueueStatePayload) {

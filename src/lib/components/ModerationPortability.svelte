@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { draft } from '../settingsDraft.svelte';
   import { getConfig, setModeration, type AppConfig, type ModerationCommit } from '../ipc';
   import { configSync } from '../configSync.svelte';
 
@@ -26,7 +27,7 @@
   let status: { kind: 'success' | 'error'; message: string } | null = $state(null);
   let exporting: boolean = $state(false);
   const importing = $derived(configSync.importing === 'moderation');
-  const importDisabled = $derived(disabled || !!configSync.importing);
+  const importDisabled = $derived(disabled || !!draft.busy || !!configSync.importing);
   let exportTextarea: HTMLTextAreaElement | null = null;
   let importFileInput: HTMLInputElement | null = null;
 
@@ -176,7 +177,7 @@
 
     const ok = typeof window === 'undefined'
       ? true
-      : window.confirm('現在のNGワード、NGユーザー、ハイライトをJSONの内容で上書きします。続行しますか？');
+      : window.confirm('現在のNGワード、NGユーザー、ハイライトをJSONの内容で上書きします。' + (draft.edits.moderation ? '変更された欄の未保存分は破棄されます。' : '') + '続行しますか？');
     if (!ok) return;
 
     configSync.importing = 'moderation';

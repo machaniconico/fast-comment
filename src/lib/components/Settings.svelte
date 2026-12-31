@@ -1,19 +1,21 @@
 <script lang="ts">
+  import { draft } from '../settingsDraft.svelte';
+  import { assignmentPatch, buildSettingsCandidate, ttlMsFromSeconds, same } from '../settingsForm';
   import { onMount, onDestroy, untrack, tick } from 'svelte';
   import type {
     AppConfig, EffectRule, EffectsConfig, EffectTarget, GoalsConfig, InjectTestCommentOptions, TtsDictEntry, TtsOptions,
     TimerConfig, WelcomeConfig, YoutubeOauthStatus, TwitchOauthStatus, TwitchDeviceLogin, OAuthService,
-    ConfigCommit, OAuthClientSaved, TtsDictionaryCommit
+    ConfigCommit, OAuthClientSaved, TtsDictionaryCommit, MascotId
   } from '../ipc';
   import {
-    isTauri, getConfigSnapshot, setConfig, configChangedError, getObsUrl, getObsGoalsUrl, getObsTimerUrl, getObsPollUrl, exportCommentsCsv, injectTestComment, testKeywordEffect,
-    setTtsPaused, clearTtsQueue, skipCurrentTts, testTts, probeTtsEngine, getYoutubeOauthStatus,
+    isTauri, mascotSetEnabled, getConfigSnapshot, setGoalsShowInApp, configChangedError, getObsUrl, getObsGoalsUrl, getObsTimerUrl, getObsPollUrl, exportCommentsCsv, injectTestComment, testKeywordEffect,
+    setTtsPaused, clearTtsQueue, skipCurrentTts, probeTtsEngine, getYoutubeOauthStatus,
     connectYoutubeOauth, disconnectYoutubeOauth, getTwitchOauthStatus, beginTwitchLogin,
     awaitTwitchLogin, cancelTwitchLogin, disconnectTwitchOauth, getGoalSkinInfo, openUrl,
     getCommentLogDir, openCommentLogDir, openLicenseDoc, listListeners, deleteListener, resetAllListenerDonations
   } from '../ipc';
   import {
-    urlForEngineChange, buildVoicevoxParams, buildAutoSpeed, buildQueueLimits, kindTemplate, allTemplate,
+    urlForEngineChange,
     speakerLabel, PARAM_RANGES, type VoicevoxParamKey
   } from '../ttsSettings';
   import type { TemplateInfo, TtsEngineSpeaker, VoicevoxEngineKind } from '../ipc';
@@ -29,11 +31,51 @@
     type AppearanceTimeDisplay,
     type AppearanceViewerDisplay
   } from '../theme.svelte';
-  import { buildCsv, setNotify, store } from '../stores.svelte';
+  import { buildCsv, store } from '../stores.svelte';
   import ConfigPortability from './ConfigPortability.svelte';
   import BackupPanel from './BackupPanel.svelte';
   import SoundEffectsSettings from './SoundEffectsSettings.svelte';
   import DanmakuSettings from './DanmakuSettings.svelte';
+  import { names, slotBackend, usedEngines, type Engine } from '../ttsEngines';
+  import TtsTest from './TtsTest.svelte';
+  import { validCid } from '../channelOverrides';
+  import SeikaSettings from './SeikaSettings.svelte';
+  import ChannelOverridesDialog from './ChannelOverridesDialog.svelte';
+  import { setConfig, ttsSpeakText, type SeikaSpeaker } from '../ipc';
+  let yukariSetup = $state(false);
+  let seikaSpeakers = $state<SeikaSpeaker[] | null>(null);
+  $effect(() => {
+    void config?.tts.options.assistantSeikaUrl;
+    void config?.tts.options.assistantSeikaUsername;
+    void draft.seikaPassword;
+    seikaSpeakers = null;
+  });
+  let channelEdit = $state<AppConfig['channels'][number]>();
+  let manualOpen = $state(false);
+  let manualText = $state('');
+  async function toggleReading() {
+    if (!draft.saved || draft.busy || draft.blocked) return;
+    await draft.commitVolume();
+    if (draft.busy) return;
+    draft.busy = '読み上げを切り替え中…';
+    try {
+      // 未保存の声・認証情報は含めず、保存済みの親スイッチだけを更新する。
+      const next = structuredClone(draft.saved);
+      next.tts.enabled = next.tts.enabled === false;
+      const result = await setConfig(next, draft.revision);
+      if (!result) throw new Error();
+      draft.receive(result);
+    } catch {
+      ui.showToast('読み上げを切り替えられませんでした。設定を確認してください。', 'error');
+    } finally {
+      draft.busy = '';
+    }
+  }
+  async function manualSpeak() {
+    try { await draft.flush(); await ttsSpeakText(manualText); }
+    catch { ui.showToast('読み上げに失敗しました', 'error'); }
+  }
+  import MascotSettings from './MascotSettings.svelte';
   import ModerationPortability from './ModerationPortability.svelte';
   import TtsDictionaryPortability from './TtsDictionaryPortability.svelte';
   import ModerationTester from './ModerationTester.svelte';
@@ -45,19 +87,19 @@
   import AchievementsSettings from './AchievementsSettings.svelte';
   import SettingsSection from './SettingsSection.svelte';
   import { settingsCollapse } from '../settingsCollapse.svelte';
-  import { sanitizeXPostNumbers } from '../xAutopost';
   import { DEFAULT_TWITCASTING_CALLBACK_PORT } from '../twitcasting';
   import { appUpdate } from '../appUpdate.svelte';
   import { configReloadMessage, configSync } from '../configSync.svelte';
   import { progressLabel, statusText } from '../appUpdate';
 
   interface Props {
+    ttsPaused?: boolean;
     onConfigSaved?: (config: AppConfig, revision: number) => void;
     onStartupLaunchApprovalChanged?: (needsApproval: boolean) => void;
     focus?: 'all' | 'goals' | 'danmaku' | 'achievements';
   }
 
-  let { onConfigSaved, onStartupLaunchApprovalChanged, focus = 'all' }: Props = $props();
+  let { ttsPaused = $bindable(false), onConfigSaved, onStartupLaunchApprovalChanged, focus = 'all' }: Props = $props();
   let localApiSettings: { refreshStatus: () => Promise<void> } | undefined = $state();
 
   function onThemeChange(event: Event) {
@@ -188,6 +230,9 @@
     dropMissingGoalsTemplate();
   }
 
+  let mascotSettings = $state<MascotSettings>();
+  let pendingMascot = $state<{ character: MascotId; enabled: boolean } | null>(null);
+  let mascotError = $state('');
   let saving: boolean = $state(false);
   let twitcastingPortInvalid = $state(false);
   let xPostPortInvalid = $state(false);
@@ -198,14 +243,28 @@
   let baseRevision: number | undefined;
   const reloading = $state({ all: 0, moderation: 0, twitcasting: 0, xPost: 0 });
   // 全体保存の応答はフォーム全体を置き換えるので、保存中も入力させない。
-  const allFieldsLocked = $derived(saving || reloading.all > 0 || configSync.importing === 'all');
+  const allFieldsLocked = $derived(saving || !!draft.busy || reloading.all > 0 || configSync.importing === 'all');
   const moderationFieldsLocked = $derived(reloading.moderation > 0 || configSync.importing === 'moderation');
   // 規則の保存が済み、再読込を待っている間は全体を読み直せる。
   const manualReloadDisabled = $derived(
-    saving || allFieldsLocked || configSync.importing === 'ttsDictionary'
+    saving || allFieldsLocked || !!pendingMascot || configSync.importing === 'ttsDictionary'
       || (configSync.importing === 'moderation' && reloading.moderation === 0)
   );
+  const localError = $derived.by(() => {
+    const cidMessage = 'CID は 0〜4294967295 の整数です';
+    if (!validCid(config?.tts.options.assistantSeikaCid)) return { path: 'assistantSeikaCid', message: cidMessage };
+    if (!validCid(config?.mascot.characters.yukari.assistantSeikaCid)) {
+      return { path: 'mascot.characters.yukari.assistantSeikaCid', message: cidMessage };
+    }
+    for (const [key, n] of Object.entries(config?.tts.options.assistantSeikaEffects ?? {})) {
+      if (n != null && (!Number.isFinite(n) || n < 0 || (key === 'speed' && !n))) {
+        return { path: 'assistantSeikaEffects.' + key, message: '速度は正の数、ほかの効果は 0 以上にしてください' };
+      }
+    }
+  });
   const saveBlockedReason = $derived.by(() => {
+    if (localError) return localError.message;
+    if (pendingMascot) return 'マスコット設定を保存中です';
     if (configSync.reloadRequired) return configReloadMessage;
     if (configSync.importing) return '設定をインポート中です';
     if (configSync.reloading) return '設定を読み込み中です';
@@ -308,33 +367,6 @@
   let testCommentMsgTimer: ReturnType<typeof setTimeout> | null = null;
   let ttsControlMsgTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // ── TTS options accessors (config.tts.options mirrors Rust TtsOptions) ──
-  // Keys are partitioned by value type so reads/writes stay type-checked
-  // against the TtsOptions interface.
-  type TtsNumKey = {
-    [K in keyof TtsOptions]-?: NonNullable<TtsOptions[K]> extends number ? K : never;
-  }[keyof TtsOptions];
-  type TtsBoolKey = {
-    [K in keyof TtsOptions]-?: NonNullable<TtsOptions[K]> extends boolean ? K : never;
-  }[keyof TtsOptions];
-
-  function ttsNum(key: TtsNumKey, fallback: number): number {
-    const v = config?.tts.options?.[key];
-    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
-  }
-  function ttsBool(key: TtsBoolKey, fallback: boolean): boolean {
-    const v = config?.tts.options?.[key];
-    return typeof v === 'boolean' ? v : fallback;
-  }
-  function setTtsNum(key: TtsNumKey, value: number) {
-    if (!config) return;
-    config.tts.options[key] = value;
-  }
-  function setTtsBool(key: TtsBoolKey, value: boolean) {
-    if (!config) return;
-    config.tts.options[key] = value;
-  }
-
   // Bound proxies for TTS option fields
   // Rust default for tts.options.maxLength is 140 (config.rs default_max_read_len).
   // Initial/fallback must match so an unedited save does not silently change it.
@@ -342,6 +374,7 @@
   let voicevoxSpeaker: number = $state(1);
   let maxLength: number = $state(MAX_LENGTH_DEFAULT);
   let stripEmoji: boolean = $state(true);
+  let zundamonStyle: boolean = $state(false);
   let readName: boolean = $state(true);
   let bouyomiPath: string = $state('');
   let bouyomiLaunchElevated: boolean = $state(false);
@@ -364,10 +397,24 @@
   const DEFAULT_URL_VOICEVOX = 'http://127.0.0.1:50021';
   let voicevoxEngine: VoicevoxEngineKind = $state('voicevox');
   let voicevoxUrl: string = $state(DEFAULT_URL_VOICEVOX);
+  let voicevoxAutoLaunch = $state(true);
   let probing: boolean = $state(false);
   let probeMsg: string = $state('');
   let probeOk: boolean | null = $state(null);
   let probeSpeakers: TtsEngineSpeaker[] = $state([]);
+  let voicevoxMascotSpeakers: TtsEngineSpeaker[] = $state([]);
+  const mascotSpeakers = $derived(voicevoxEngine === 'voicevox' ? probeSpeakers : voicevoxMascotSpeakers);
+  let probingMascot: MascotId | null = $state(null);
+  type MascotProbeResults = Partial<Record<MascotId, { speakerId: number; status: string }>>;
+  let backendMascotProbeResults: MascotProbeResults = $state({});
+  let voicevoxMascotProbeResults: MascotProbeResults = $state({});
+  const mascotProbeResults = $derived(voicevoxEngine === 'voicevox' ? backendMascotProbeResults : voicevoxMascotProbeResults);
+  const ttsBackendValue = $derived.by(() => {
+    const backend = config?.tts.backend ?? 'none';
+    return backend === 'voicevox' && probeSpeakers.some((sp) => sp.id === voicevoxSpeaker && sp.style)
+      ? `voicevox:${voicevoxSpeaker}`
+      : backend;
+  });
   const PARAM_LABELS: [VoicevoxParamKey, string][] = [
     ['speedScale', '話速'], ['pitchScale', '音高'], ['intonationScale', '抑揚'],
     ['volumeScale', '音量'], ['prePhonemeLength', '開始無音(秒)'], ['postPhonemeLength', '終了無音(秒)']
@@ -402,74 +449,39 @@
   let listenerResetting = $state(false);
   let listenerResetMsg = $state('');
   let listenerSeq = 0;
-  let ttsPaused: boolean = $state(false);
   let ttsControlBusy: boolean = $state(false);
   let ttsControlMsg: string = $state('');
-  let testingTts: boolean = $state(false);
-  let testTtsMsg: string = $state('');
-  let testTtsOk: boolean | null = $state(null);
   let speechVoices: SpeechSynthesisVoice[] = $state([]);
   let speechVoicesListenerAttached: boolean = false;
   let obsTtlSeconds: number = $state(12);
 
   function hydrateConfig(nextConfig: AppConfig | null) {
+    const previousBackend = config?.tts.backend;
     config = nextConfig;
     oauthConfigRevision.twitcasting += 1;
     oauthConfigRevision.xPost += 1;
     twitcastingPortInvalid = false;
     xPostPortInvalid = false;
     if (config) {
+      config.tts.options.assistantSeikaEffects ??= {};
       config.backup ??= { enabled: true, keep: 10 };
+      config.ui.showDonationPanel ??= false;
+      config.ui.showFirstCommentPanel ??= false;
       applyModerationConfig(config.moderation);
-      credTwitchOauth = config.credentials?.twitchOauth ?? '';
-      credTwitchUsername = config.credentials?.twitchUsername ?? '';
-      credTwitchClientId = config.credentials?.twitchClientId ?? '';
-      credTwitchClientSecret = config.credentials?.twitchClientSecret ?? '';
-      credYoutubeApiKey = config.credentials?.youtubeApiKey ?? '';
-      credYoutubeOauthClientId = config.credentials?.youtubeOauthClientId ?? '';
-      credXAuthToken = config.credentials?.xAuthToken ?? '';
-      credXCsrfToken = config.credentials?.xCsrfToken ?? '';
-      voicevoxSpeaker = ttsNum('voicevoxSpeaker', 1);
-      maxLength = ttsNum('maxLength', MAX_LENGTH_DEFAULT);
-      stripEmoji = ttsBool('stripEmoji', true);
-      readName = ttsBool('readName', true);
-      bouyomiPath = config.tts.options.bouyomiPath ?? '';
-      bouyomiLaunchElevated = ttsBool('bouyomiLaunchElevated', false);
-      webSpeechRate = ttsNum('webSpeechRate', 1);
-      webSpeechPitch = ttsNum('webSpeechPitch', 1);
-      webSpeechVolume = ttsNum('webSpeechVolume', 1);
-      webSpeechVoice = config.tts.options.webSpeechVoice ?? '';
-      ttsDictionary = normalizeTtsDictionary(config.tts.options.dictionary);
-      nameFormat = config.tts.options.nameFormat ?? '{name}';
-      excludeUsersText = (config.tts.options.excludeUsers ?? []).join('\n');
-      for (const [k] of READ_KIND_LABELS) readKinds[k] = config.tts.options.readKinds?.[k] !== false;
-      skipCommands = ttsBool('skipCommands', false);
-      {
-        const o = config.tts.options;
-        voicevoxEngine = o.voicevoxEngine === 'aivisSpeech' ? 'aivisSpeech' : 'voicevox';
-        voicevoxUrl = o.voicevoxUrl ?? DEFAULT_URL_VOICEVOX;
-        for (const [k] of PARAM_LABELS) vvParams[k] = o.voicevoxParams?.[k] ?? null;
-        autoSpeedEnabled = o.autoSpeed?.enabled ?? false;
-        autoQueueThreshold = o.autoSpeed?.queueThreshold ?? 2;
-        autoPerQueued = o.autoSpeed?.perQueued ?? 0.1;
-        autoLengthThreshold = o.autoSpeed?.lengthThreshold ?? 40;
-        autoPerTenChars = o.autoSpeed?.perTenChars ?? 0.05;
-        autoMaxSpeed = o.autoSpeed?.maxSpeed ?? 1.6;
-        queueMaxPending = o.queue?.maxPending ?? 64;
-        queueMaxWaitSec = o.queue?.maxWaitSec ?? 0;
-        templateAll = o.templates?.all ?? '{name} {text}';
-        for (const [k] of READ_KIND_LABELS) {
-          const t = o.templates?.[k] ?? null;
-          templateOn[k] = t !== null;
-          templateText[k] = t ?? '';
-        }
-        probeSpeakers = [];
-        probeMsg = '';
-        probeOk = null;
-      }
-      logEnabled = config.log?.enabled !== false;
-      logRetentionDays = typeof config.log?.retentionDays === 'number' ? config.log.retentionDays : 30;
-      normalizeObsConfig(true);
+      const previousEngine = voicevoxEngine;
+      const previousUrl = voicevoxUrl;
+      ({ ngWords, ngUsers, highlights, credTwitchOauth, credTwitchUsername, credTwitchClientId,
+      credTwitchClientSecret, credYoutubeApiKey, credYoutubeOauthClientId, credXAuthToken, credXCsrfToken,
+      voicevoxSpeaker, maxLength, stripEmoji, zundamonStyle, readName, bouyomiPath, bouyomiLaunchElevated,
+      webSpeechRate, webSpeechPitch, webSpeechVolume, webSpeechVoice, ttsDictionary, nameFormat,
+      excludeUsersText, readKinds, skipCommands, voicevoxEngine, voicevoxUrl, voicevoxAutoLaunch, vvParams, autoSpeedEnabled,
+      autoQueueThreshold, autoPerQueued, autoLengthThreshold, autoPerTenChars, autoMaxSpeed, queueMaxPending,
+      queueMaxWaitSec, templateAll, templateOn, templateText, logEnabled, logRetentionDays, obsTtlSeconds } = draft.form(config));
+      const endpointChanged = previousEngine !== voicevoxEngine || previousUrl !== voicevoxUrl;
+      if (endpointChanged) resetBackendProbe();
+      if (endpointChanged || previousBackend === undefined ||
+        (previousBackend !== 'voicevox' && config.tts.backend === 'voicevox')) autoProbeTtsEngine();
+      normalizeObsConfig();
       normalizeGoalsConfig();
       normalizeTimerConfig();
       normalizeEffectsConfig();
@@ -478,7 +490,41 @@
     }
   }
 
+  function readForm() {
+    return $state.snapshot({ assignments: assignmentPatch(config!), ngWords, ngUsers, highlights, credTwitchOauth, credTwitchUsername, credTwitchClientId,
+      credTwitchClientSecret, credYoutubeApiKey, credYoutubeOauthClientId, credXAuthToken, credXCsrfToken,
+      voicevoxSpeaker, maxLength, stripEmoji, zundamonStyle, readName, bouyomiPath, bouyomiLaunchElevated,
+      webSpeechRate, webSpeechPitch, webSpeechVolume, webSpeechVoice, ttsDictionary, nameFormat,
+      excludeUsersText, readKinds, skipCommands, voicevoxEngine, voicevoxUrl, voicevoxAutoLaunch, vvParams, autoSpeedEnabled,
+      autoQueueThreshold, autoPerQueued, autoLengthThreshold, autoPerTenChars, autoMaxSpeed, queueMaxPending,
+      queueMaxWaitSec, templateAll, templateOn, templateText, logEnabled, logRetentionDays, obsTtlSeconds });
+  }
+
+  function candidate() {
+    return buildSettingsCandidate($state.snapshot(config!), readForm());
+  }
+
+  function showDraft() {
+    if (!draft.candidate) return;
+    hydrateConfig(structuredClone(draft.candidate));
+    baseRevision = draft.revision;
+    draft.begin(candidate());
+  }
+
+  async function changeGoals(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const checked = input.checked;
+    input.checked = !checked;
+    input.disabled = true;
+    try {
+      const commit = await setGoalsShowInApp(checked);
+      if (commit) applyCommit(commit.revision, () => { if (config) config.goals.showInApp = commit.showInApp; });
+    } catch { ui.showToast('目標の表示設定を保存できませんでした', 'error'); }
+    finally { input.disabled = false; }
+  }
+
   function applyModerationConfig(rules: AppConfig['moderation']) {
+    bulk = {};
     if (config) config.moderation = rules;
     ngWords = normalizeModerationEntries(rules.ngWords);
     ngUsers = normalizeModerationEntries(rules.ngUsers);
@@ -496,7 +542,9 @@
     if (revision === null || destroyed || !newerThanBase(revision)) return;
     // コマンドが settle した後に届いた接続系の通知は反映しない。基準より新しい保存なので読み直しを求める。
     if (!late && baseRevision !== undefined && revision === baseRevision + 1) {
+      const before = candidate();
       apply();
+      draft.commit(before, candidate(), revision);
       baseRevision = revision;
     } else {
       configSync.reloadRequired = true;
@@ -526,14 +574,16 @@
 
       if (scope === 'all') {
         if (newer) {
-          hydrateConfig(saved);
-          baseRevision = revision;
-          setNotify(saved.ui.notifySound, saved.ui.notifyVolume);
-          store.setSoundVolume(saved.soundEffects?.volume ?? 0.6);
+          draft.receive(snapshot);
+          showDraft();
+          baseRevision = draft.revision;
           onConfigSaved?.(saved, revision);
         }
         // 基準と同じ revision を読めたなら、フォームは保存済みの設定と揃っている。
-        if (baseRevision === revision) configSync.reloadRequired = false;
+        if (baseRevision === revision && revision >= configSync.revision) {
+          configSync.reloadRequired = false;
+          draft.refresh();
+        }
       } else if (newer) {
         // 部分読込では基準を進めない。基準より新しい保存があったので、全体の読み直しを求める。
         if (scope === 'moderation') applyModerationConfig(saved.moderation);
@@ -616,12 +666,14 @@
   });
 
   onDestroy(() => {
+    draft.seikaPassword = undefined;
     destroyed = true;
     if (twitchLoginPending) {
       twitchLoginPending = false;
       // 自分が開始したログイン待機を止め、Rust 側のポーリングを残さない。
       cancelTwitchLogin().catch(() => {});
     }
+    draft.blocked = '';
     if (saveMsgTimer !== null) clearTimeout(saveMsgTimer);
     if (copiedObsTimer !== null) clearTimeout(copiedObsTimer);
     if (copiedGiftObsTimer !== null) clearTimeout(copiedGiftObsTimer);
@@ -813,13 +865,7 @@
     return Math.trunc(n);
   }
 
-  function ttlMsFromSeconds(value: unknown): number {
-    const n = typeof value === 'number' ? value : Number(value);
-    if (!Number.isFinite(n) || n <= 0) return 12000;
-    return Math.round(n * 1000);
-  }
-
-  function normalizeObsConfig(syncSeconds: boolean) {
+  function normalizeObsConfig() {
     if (!config) return;
     config.obs.template = (config.obs.template || 'default').trim() || 'default';
     config.obs.fontScalePct = clampInt(config.obs.fontScalePct, 100, 50, 200);
@@ -829,11 +875,11 @@
     config.obs.bgOpacityPct = clampInt(config.obs.bgOpacityPct, 0, 0, 100);
     config.obs.position = config.obs.position === 'top' ? 'top' : 'bottom';
     config.obs.showPlatform = config.obs.showPlatform !== false;
-    if (syncSeconds) obsTtlSeconds = config.obs.ttlMs / 1000;
   }
 
   function normalizeParticipationConfig() {
     if (!config) return;
+    config.participation.enabled ??= false;
     config.participation.max = clampInt(config.participation.max, 0, 0, 4294967295);
   }
 
@@ -1070,13 +1116,6 @@
     config.effects.rules = config.effects.rules.filter((_, i) => i !== index);
   }
 
-  function normalizeWebSpeechSettings() {
-    webSpeechRate = clampNumber(webSpeechRate, 1, 0.5, 2);
-    webSpeechPitch = clampNumber(webSpeechPitch, 1, 0, 2);
-    webSpeechVolume = clampNumber(webSpeechVolume, 1, 0, 1);
-    webSpeechVoice = webSpeechVoice.trim();
-  }
-
   function normalizeTtsDictionary(entries: TtsOptions['dictionary']): TtsDictEntry[] {
     return (entries ?? []).map((entry) => ({
       from: typeof entry.from === 'string' ? entry.from : '',
@@ -1086,7 +1125,7 @@
   }
 
   function hasTtsDictionaryEdits(): boolean {
-    const saved = config?.tts.options.dictionary ?? [];
+    const saved = draft.saved?.tts.options.dictionary ?? [];
     return saved.length !== ttsDictionary.length || saved.some((entry, index) => {
       const draft = ttsDictionary[index];
       return entry.from !== draft.from || entry.to !== draft.to || !!entry.regex !== !!draft.regex;
@@ -1293,16 +1332,20 @@
     addHighlight();
   }
 
+  let bulk = $state<Record<string,string>>({});
   function syncNgWordsFromTextarea(event: Event) {
-    ngWords = parseModerationText((event.currentTarget as HTMLTextAreaElement).value);
+    bulk.ngWords = (event.currentTarget as HTMLTextAreaElement).value;
+    ngWords = parseModerationText(bulk.ngWords);
   }
 
   function syncNgUsersFromTextarea(event: Event) {
-    ngUsers = parseModerationText((event.currentTarget as HTMLTextAreaElement).value);
+    bulk.ngUsers = (event.currentTarget as HTMLTextAreaElement).value;
+    ngUsers = parseModerationText(bulk.ngUsers);
   }
 
   function syncHighlightsFromTextarea(event: Event) {
-    highlights = parseModerationText((event.currentTarget as HTMLTextAreaElement).value);
+    bulk.highlights = (event.currentTarget as HTMLTextAreaElement).value;
+    highlights = parseModerationText(bulk.highlights);
   }
 
   function fillRandomTestComment() {
@@ -1409,135 +1452,315 @@
     }
   }
 
-  async function onTestTts() {
-    if (testingTts) return;
-    testingTts = true;
-    testTtsMsg = '';
-    testTtsOk = null;
-    try {
-      testTtsMsg = await testTts();
-      testTtsOk = true;
-    } catch (e) {
-      testTtsMsg = e instanceof Error ? e.message : String(e);
-      testTtsOk = false;
-    } finally {
-      testingTts = false;
+  let probeSeq = 0;
+  let probeOrigin: 'panel' | 'quick' | 'row' = 'quick';
+  let probeUrl = '';
+  const currentRowProbeUrl = () => voicevoxEngine === 'voicevox' ? voicevoxUrl.trim() : DEFAULT_URL_VOICEVOX;
+
+  function cancelTtsProbe() {
+    probeSeq++;
+    probing = false;
+    probingMascot = null;
+  }
+
+  function resetBackendProbe() {
+    if (probing && (probeOrigin !== 'row' || probeUrl !== currentRowProbeUrl())) cancelTtsProbe();
+    probeSpeakers = [];
+    backendMascotProbeResults = {};
+    probeMsg = '';
+    probeOk = null;
+  }
+
+  function autoProbeTtsEngine(retryFailedProbe = false) {
+    if ((config?.tts.backend === 'voicevox' || retryFailedProbe) &&
+        focus === 'all' && isTauri() && probeSpeakers.length === 0) {
+      void runTtsProbe(true);
     }
   }
 
-  let probeSeq = 0;
+  function setTtsBackend(backend: AppConfig['tts']['backend']) {
+    if (!config) return;
+    config.tts.backend = backend;
+    if (backend === 'voicevox') autoProbeTtsEngine();
+  }
+
+  function onTtsBackendChange(event: Event) {
+    const select = event.currentTarget as HTMLSelectElement;
+    rememberInitiator(select);
+    const value = select.value;
+    if (value.startsWith('voicevox:')) {
+      voicevoxSpeaker = Number(value.slice('voicevox:'.length));
+      setTtsBackend('voicevox');
+    } else {
+      setTtsBackend(value as AppConfig['tts']['backend']);
+    }
+    // 「VOICEVOX 系」を選んでも話者が設定済みならモデルの項目を表示する。
+    select.value = ttsBackendValue;
+  }
+
+  function applyMascotVoice() {
+    if (!config || allFieldsLocked) return;
+    if (voicevoxEngine !== 'voicevox') {
+      voicevoxUrl = urlForEngineChange(voicevoxUrl, 'voicevox');
+      voicevoxEngine = 'voicevox';
+      resetBackendProbe();
+    }
+    setTtsBackend('voicevox');
+  }
+
+  const characters = [
+    { id: 'zundamon', name: 'ずんだもん', defaultSpeakerId: 3 },
+    { id: 'metan', name: '四国めたん', defaultSpeakerId: 2 },
+    { id: 'tsumugi', name: '春日部つむぎ', defaultSpeakerId: 8 },
+    { id: 'yukari', name: '結月ゆかり' }
+  ] as const;
+  const engines = $derived.by(() => usedEngines(config?.tts.backend ?? 'none', config?.mascot.characters));
+  const showVoicevox = $derived.by(() => config?.tts.backend !== 'assistantSeika' && config?.tts.backend !== 'bouyomi');
+  const showRowVoices = $derived(showVoicevox || engines.has('voicevox'));
+  const editable = $derived([...engines].filter(engine => engine !== 'assistantSeika' || !yukariSetup));
+  const tabbed = $derived(editable.length > 1);
+  let selected = $state<Engine>();
+  let previousDefault: AppConfig['tts']['backend'] | undefined;
+  let initiator: HTMLSelectElement | undefined;
+  // Shared between the inline editor and setup while a CID holds the invalid NaN sentinel.
+  let cidText = $state(['', '']);
+
+  // Keep the preferred Seika selection while its editor belongs to setup.
+  const active = $derived(selected && editable.includes(selected) ? selected : editable[0]);
+  $effect.pre(() => {
+    const backend = config?.tts.backend;
+    if (backend && backend !== previousDefault && backend !== 'none' && editable.includes(backend)) {
+      selected = backend;
+    } else if (!selected || !engines.has(selected)) {
+      selected = editable[0];
+    }
+    previousDefault = backend;
+  });
+
+  function rememberInitiator(select: HTMLSelectElement) {
+    initiator = select;
+    void tick().then(() => { if (initiator === select) initiator = undefined; });
+  }
+
+  function navigateEngine(event: KeyboardEvent, index: number) {
+    const count = editable.length;
+    const positions: Record<string, number> = {
+      ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count,
+      Home: 0, End: count - 1,
+    };
+    if (!Object.hasOwn(positions, event.key)) return;
+    event.preventDefault();
+    selected = editable[positions[event.key]];
+    document.getElementById('tts-engine-tab-' + selected)?.focus();
+  }
+
+  $effect.pre(() => {
+    // Capture before keyed DOM removal, including changes from asynchronous commits.
+    const current = active;
+    const multiple = tabbed;
+    const rows = showRowVoices;
+    const quick = showVoicevox;
+    const source = initiator;
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement) || !focused.closest('#settings-tts')) return;
+    const panel = focused.closest<HTMLElement>('[data-tts-engine]');
+    const displaced = (panel && panel.dataset.ttsEngine !== current)
+      || (focused.matches('[role=tab]') && (!multiple || focused.id !== 'tts-engine-tab-' + current))
+      || (!rows && focused.matches('.row-voice, .row-probe'))
+      || (quick && focused.matches('.panel-probe'))
+      || (!quick && focused.id === 'tts-voicevox-probe');
+    if (!displaced) return;
+    void tick().then(() => {
+      if (destroyed || (document.activeElement !== document.body && document.activeElement !== focused)) return;
+      if (focused.isConnected && focused.getClientRects().length && focused.tabIndex >= 0) return;
+      const fallback = document.querySelector<HTMLElement>(
+        '#settings-tts [role=tab][aria-selected=true], #settings-tts [data-tts-engine]:not([hidden]) :is(input,select):enabled'
+      );
+      (source?.isConnected && source.matches(':enabled') ? source : fallback ?? document.getElementById('tts-backend'))?.focus();
+    });
+  });
+
+  const locations: Record<string, [Engine, string]> = {
+    assistantSeikaCid: ['assistantSeika', 'seika-cid-0'],
+    'mascot.characters.yukari.assistantSeikaCid': ['assistantSeika', 'seika-cid-1'],
+    assistantSeikaUrl: ['assistantSeika', 'seika-url'],
+    assistantSeikaUsername: ['assistantSeika', 'seika-user'],
+    bouyomiHost: ['bouyomi', 'tts-bouyomi-host'], bouyomiPort: ['bouyomi', 'tts-bouyomi-port'],
+    bouyomiVoice: ['bouyomi', 'bouyomi-voice'], bouyomiPath: ['bouyomi', 'tts-bouyomi-path'],
+    bouyomiLaunchElevated: ['bouyomi', 'tts-bouyomi-elevated'],
+    webSpeechRate: ['webSpeech', 'tts-web-rate'], webSpeechPitch: ['webSpeech', 'tts-web-pitch'],
+    webSpeechVolume: ['webSpeech', 'tts-web-volume'], webSpeechVoice: ['webSpeech', 'tts-web-voice'],
+    voicevoxEngine: ['voicevox', 'tts-voicevox-engine'], voicevoxUrl: ['voicevox', 'tts-voicevox-url'],
+    voicevoxSpeaker: ['voicevox', 'tts-voicevox-speaker'], voicevoxAutoLaunch: ['voicevox', 'tts-voicevox-auto-launch'],
+    'autoSpeed.enabled': ['voicevox', 'tts-auto-enabled'],
+    'autoSpeed.queueThreshold': ['voicevox', 'tts-auto-queue-threshold'],
+    'autoSpeed.perQueued': ['voicevox', 'tts-auto-per-queued'],
+    'autoSpeed.lengthThreshold': ['voicevox', 'tts-auto-length-threshold'],
+    'autoSpeed.perTenChars': ['voicevox', 'tts-auto-per-ten-chars'],
+    'autoSpeed.maxSpeed': ['voicevox', 'tts-auto-max-speed'],
+    'queue.maxPending': ['voicevox', 'tts-queue-max-pending'],
+    'queue.maxWaitSec': ['voicevox', 'tts-queue-max-wait'],
+  };
+  for (const [key] of PARAM_LABELS) locations['voicevoxParams.' + key] = ['voicevox', 'tts-vv-' + key];
+  for (const key of ['speed', 'volume', 'pitch', 'intonation']) {
+    locations['assistantSeikaEffects.' + key] = ['assistantSeika', 'seika-' + key];
+  }
+  const errorPath = $derived(localError?.path ?? draft.invalidPath.replace(/^tts\.options\./, ''));
+  const locationInfo = $derived(Object.hasOwn(locations, errorPath) ? locations[errorPath] : undefined);
+  const errorEngine = $derived(locationInfo?.[0]);
+  const advancedError = $derived(/^(assistantSeikaEffects|voicevoxParams|autoSpeed|queue)\./.test(errorPath));
+  const reachable = $derived(errorEngine && (editable.includes(errorEngine) || (errorEngine === 'assistantSeika' && yukariSetup))
+    && (errorPath !== 'voicevoxAutoLaunch' || voicevoxEngine === 'voicevox'));
+
+  $effect(() => {
+    void yukariSetup;
+    const input = reachable && locationInfo && document.getElementById(locationInfo[1]);
+    if (!input) return;
+    input.setAttribute('aria-invalid', 'true');
+    input.setAttribute('aria-describedby', 'tts-error');
+    return () => {
+      input.removeAttribute('aria-invalid');
+      input.removeAttribute('aria-describedby');
+    };
+  });
+
+  async function revealError() {
+    if (!locationInfo) return;
+    const [engine, id] = locationInfo;
+    if (engine === 'assistantSeika' && yukariSetup) {
+      if (settingsCollapse.enabled && settingsCollapse.query.trim() && !settingsCollapse.matches['settings-mascot']) {
+        settingsCollapse.query = '';
+      }
+      settingsCollapse.open('settings-mascot');
+    }
+    if (editable.includes(engine)) selected = engine;
+    await tick();
+    const input = document.getElementById(id);
+    const details = input?.closest('details');
+    if (details) details.open = true;
+    input?.focus();
+  }
+
+  $effect.pre(() => {
+    const available = { panel: active === 'voicevox' && !showVoicevox, quick: showVoicevox, row: showRowVoices };
+    if (probing && !available[probeOrigin]) {
+      cancelTtsProbe();
+      if (probeOk === null) probeMsg = '';
+    }
+  });
+
+  function changeAssignment(id: MascotId, select: HTMLSelectElement) {
+    if (!config) return;
+    rememberInitiator(select);
+    config.mascot.characters[id].ttsBackend = (select.value || null) as Engine | null;
+  }
+
+  async function toggleMascotEnabled(character: MascotId, enabled: boolean, activateVoice = false) {
+    if (!config || allFieldsLocked || pendingMascot) return;
+    pendingMascot = { character, enabled };
+    mascotError = '';
+    try {
+      const result = await mascotSetEnabled(character, enabled);
+      if (!result) throw new Error('アプリに接続できません');
+      applyCommit(result.revision, () => {
+        if (config) config.mascot.characters[character].enabled = result.snapshot.enabled;
+      });
+      mascotSettings?.receive(result.snapshot);
+      if (activateVoice && result.snapshot.enabled && !config.mascot.characters[character].ttsBackend) applyMascotVoice();
+      if (!result.snapshot.enabled && result.snapshot.visible) {
+        mascotError = 'OFF にしましたが、非表示にできませんでした。「非表示にする」を押してください。';
+      }
+    } catch (error) {
+      mascotError = `マスコット設定を保存できませんでした（${String(error)}）`;
+    } finally {
+      pendingMascot = null;
+    }
+  }
 
   function onVoicevoxEngineChange(e: Event) {
     const next: VoicevoxEngineKind = (e.currentTarget as HTMLSelectElement).value === 'aivisSpeech' ? 'aivisSpeech' : 'voicevox';
     voicevoxUrl = urlForEngineChange(voicevoxUrl, next);
     voicevoxEngine = next;
-    probeSeq++;
-    probing = false;
-    probeSpeakers = [];
-    probeMsg = '';
-    probeOk = null;
+    resetBackendProbe();
+    autoProbeTtsEngine();
   }
 
-  async function onProbeTtsEngine() {
+  async function runTtsProbe(silent: boolean, mascot?: { id: MascotId; speakerId: number }, panel = false) {
     if (probing) return;
+    probeOrigin = mascot ? 'row' : panel ? 'panel' : 'quick';
+    const engine = mascot ? 'voicevox' : voicevoxEngine;
+    const url = mascot ? currentRowProbeUrl() : voicevoxUrl.trim();
+    probeUrl = url;
+    const matchesBackend = () => engine === voicevoxEngine && url === voicevoxUrl.trim();
+    function storeResult(speakers: typeof probeSpeakers, status: string) {
+      const backend = matchesBackend();
+      if (backend) probeSpeakers = speakers;
+      else voicevoxMascotSpeakers = speakers;
+      if (mascot) {
+        const results = backend ? backendMascotProbeResults : voicevoxMascotProbeResults;
+        results[mascot.id] = { speakerId: mascot.speakerId, status };
+      }
+    }
     probing = true;
-    probeMsg = '';
-    probeOk = null;
+    probingMascot = mascot?.id ?? null;
+    if (!silent && matchesBackend()) {
+      probeMsg = '接続中…';
+      probeOk = null;
+    }
     const seq = ++probeSeq;
     try {
-      const r = await probeTtsEngine(voicevoxEngine, voicevoxUrl.trim());
-      if (seq !== probeSeq) return;
-      probeSpeakers = r.speakers;
-      probeMsg = `接続 OK: ${r.version} / 話者 ${r.speakers.length} 件`;
-      probeOk = true;
-    } catch (e) {
-      if (seq !== probeSeq) return;
-      probeSpeakers = [];
-      probeMsg = e instanceof Error ? e.message : String(e);
-      probeOk = false;
+      if (engine === 'voicevox') {
+        await tick();
+        if (destroyed || seq !== probeSeq) return;
+        await draft.flush(false);
+        if (destroyed || seq !== probeSeq) return;
+      }
+      const r = await probeTtsEngine(engine, url, !silent);
+      if (destroyed || seq !== probeSeq) return;
+      const seen = new Set<number>();
+      const speakers = r.speakers.filter((sp) => {
+        if (seen.has(sp.id)) return false;
+        seen.add(sp.id);
+        return true;
+      });
+      storeResult(speakers, mascot && !seen.has(mascot.speakerId) ? '話者なし' : '接続OK');
+      if (!silent && matchesBackend()) {
+        probeMsg = `接続OK · 話者 ${speakers.length} 件`;
+        probeOk = true;
+      }
+    } catch {
+      if (destroyed || seq !== probeSeq || silent) return;
+      storeResult([], '未接続');
+      if (matchesBackend()) {
+        probeMsg = 'エンジンに接続できません';
+        probeOk = false;
+      }
     } finally {
-      if (seq === probeSeq) probing = false;
+      if (!destroyed && seq === probeSeq) {
+        probingMascot = null;
+        probing = false;
+      }
     }
   }
 
+  let draggingVolume = false;
+
+  function finishVolumeDrag() {
+    if (!draggingVolume) return;
+    draggingVolume = false;
+    if (draft.volumePendingFrom === 'settings') void draft.commitVolume();
+  }
+
   async function onSave() {
-    if (!config || saving || saveBlockedReason) return;
+    if (!config || saving || draft.volumePending || saveBlockedReason || draft.invalid || draft.oauthError || draft.busy) return;
     saving = true;
     saveMsg = '';
-    config.moderation.ngWords = [...ngWords];
-    config.moderation.ngUsers = [...ngUsers];
-    config.moderation.highlights = [...highlights];
-    setTtsNum('voicevoxSpeaker', Number.isFinite(voicevoxSpeaker) ? Math.trunc(voicevoxSpeaker) : 1);
-    setTtsNum('maxLength', Number.isFinite(maxLength) && maxLength >= 0 ? Math.trunc(maxLength) : MAX_LENGTH_DEFAULT);
-    setTtsBool('stripEmoji', stripEmoji);
-    setTtsBool('readName', readName);
-    config.tts.options.bouyomiPath = bouyomiPath.trim();
-    setTtsBool('bouyomiLaunchElevated', bouyomiLaunchElevated);
-    normalizeWebSpeechSettings();
-    setTtsNum('webSpeechRate', webSpeechRate);
-    setTtsNum('webSpeechPitch', webSpeechPitch);
-    setTtsNum('webSpeechVolume', webSpeechVolume);
-    config.tts.options.webSpeechVoice = webSpeechVoice;
-    config.tts.options.nameFormat = nameFormat.trim() || '{name}';
-    config.tts.options.excludeUsers = parseModerationText(excludeUsersText);
-    config.tts.options.readKinds = { ...readKinds };
-    setTtsBool('skipCommands', skipCommands);
-    config.tts.options.voicevoxEngine = voicevoxEngine;
-    config.tts.options.voicevoxUrl = voicevoxUrl.trim() || urlForEngineChange('', voicevoxEngine);
-    config.tts.options.voicevoxParams = buildVoicevoxParams(vvParams);
-    config.tts.options.autoSpeed = buildAutoSpeed({
-      enabled: autoSpeedEnabled, queueThreshold: autoQueueThreshold, perQueued: autoPerQueued,
-      lengthThreshold: autoLengthThreshold, perTenChars: autoPerTenChars, maxSpeed: autoMaxSpeed
-    });
-    config.tts.options.queue = buildQueueLimits(queueMaxPending, queueMaxWaitSec);
-    config.tts.options.templates = {
-      all: allTemplate(templateAll),
-      normal: kindTemplate(templateOn.normal, templateText.normal),
-      superChat: kindTemplate(templateOn.superChat, templateText.superChat),
-      membership: kindTemplate(templateOn.membership, templateText.membership),
-      bits: kindTemplate(templateOn.bits, templateText.bits),
-      gift: kindTemplate(templateOn.gift, templateText.gift),
-      system: kindTemplate(templateOn.system, templateText.system)
-    };
-    config.log = {
-      ...config.log,
-      enabled: logEnabled,
-      retentionDays: Number.isFinite(logRetentionDays) && logRetentionDays >= 0 ? Math.trunc(logRetentionDays) : 30
-    };
-    config.obs.ttlMs = ttlMsFromSeconds(obsTtlSeconds);
-    normalizeObsConfig(false);
-    normalizeGoalsConfig();
-    normalizeTimerConfig();
-    normalizeEffectsConfig();
-    normalizeWelcomeConfig();
-    normalizeParticipationConfig();
-    // 数値欄は u32。小数・負数のままだと設定全体の保存(デシリアライズ)が失敗する。
-    if (config.xPost) config.xPost = sanitizeXPostNumbers(config.xPost);
-    config.credentials = {
-      twitchOauth: credTwitchOauth.trim(),
-      twitchUsername: credTwitchUsername.trim(),
-      twitchClientId: credTwitchClientId.trim(),
-      twitchClientSecret: credTwitchClientSecret.trim(),
-      youtubeApiKey: credYoutubeApiKey.trim(),
-      youtubeOauthClientId: credYoutubeOauthClientId.trim(),
-      xAuthToken: credXAuthToken.trim(),
-      xCsrfToken: credXCsrfToken.trim(),
-      // このフォームでは編集しない値(API モード用)。作り直しで消えないよう既存値を引き継ぐ。
-      xPostClientId: config.credentials?.xPostClientId,
-      twitcastingClientId: config.credentials?.twitcastingClientId,
-    };
     saveWarned = false;
     try {
       if (saveBlockedReason) return;
-      const result = await setConfig({
-        ...config,
-        tts: {
-          ...config.tts,
-          options: { ...config.tts.options, dictionary: normalizeTtsDictionary(ttsDictionary) },
-        },
-      }, baseRevision);
-      // Rust が正規化した保存値(ログイン中に保持した OAuth 項目を含む)でフォームを置き換える。
-      if (result) applyCommit(result.revision, () => hydrateConfig(result.config));
+      const result = await draft.saveDraft();
+      if (!result && draft.error) throw new Error(draft.error);
+      if (!result && draft.dirty) return;
       const warnings = result?.warnings ?? [];
       void localApiSettings?.refreshStatus();
       saveWarned = warnings.length > 0;
@@ -1549,8 +1772,6 @@
       }
       // client_id の変更で Twitch 側も未接続になり得るので、こちらも取り直す。
       await refreshTwitchOauth();
-      setNotify(config.ui.notifySound, config.ui.notifyVolume);
-      store.setSoundVolume(config.soundEffects?.volume ?? 0.6);
       if (result) onConfigSaved?.(result.config, result.revision);
       saveMsg = saveWarned ? `保存しました(警告: ${warnings.join(' / ')})` : '保存しました';
     } catch (e) {
@@ -1779,10 +2000,28 @@
       copiedCsvPathTimer = setTimeout(() => { copiedCsvPath = false; copiedCsvPathTimer = null; }, 1500);
     });
   }
+
+  // 再入場時は最初の pre effect から保存済みのドラフトがあるため、全入力の初期化後に復元する。
+  $effect.pre(() => {
+    void draft.version;
+    untrack(showDraft);
+  });
+  $effect.pre(() => {
+    if (!config) return;
+    const form = readForm();
+    const source = $state.snapshot(config);
+    const blocked = saveBlockedReason;
+    untrack(() => {
+      let next = buildSettingsCandidate(source,form);
+      if (draft.capture(form,next)) next = buildSettingsCandidate(source,form);
+      draft.edit(next, blocked);
+    });
+  });
 </script>
 
 <div
   class="settings"
+  data-theme={theme.resolved}
   class:focus-goals={focus === 'goals'}
   class:focus-danmaku={focus === 'danmaku'}
 >
@@ -1816,6 +2055,568 @@
     </SettingsSection>
   {/if}
   <fieldset class="settings-fields" disabled={allFieldsLocked}>
+  {#if config}
+    {#snippet seikaSetup()}
+      {#if config}
+        {#if slotBackend(config.tts.backend, 'yukari', config.mascot.characters.yukari) !== 'assistantSeika'}
+          <p>現在のバックエンドでは、ゆかりも AssistantSeika を使わない設定です。</p>
+        {/if}
+        <SeikaSettings bind:cidText bind:config bind:results={seikaSpeakers}
+          invalid={errorEngine === 'assistantSeika'} effectsInvalid={errorEngine === 'assistantSeika' && advancedError} />
+      {/if}
+    {/snippet}
+    <SettingsSection id="settings-mascot" title="マスコット（Live2D・PSD）">
+      {#if mascotError}<p role="alert" class="save-warn">{mascotError}</p>{/if}
+      <MascotSettings
+        bind:this={mascotSettings}
+        bind:yukariSetup
+        {seikaSpeakers}
+        {seikaSetup}
+        {pendingMascot}
+        {toggleMascotEnabled}
+        bind:config={config.mascot}
+        backend={config.tts.backend} {voicevoxEngine}
+        onSelection={({ modelIds, revision }) => applyCommit(revision, () => { if (config) config.live2d.modelIds = modelIds; })}
+        engineUrl={urlForEngineChange(voicevoxUrl, 'voicevox')}
+        applyVoice={applyMascotVoice}
+      />
+    </SettingsSection>
+  {/if}
+
+  {#if config}
+    {#snippet testPanel(engine: Engine, endpoint = '')}
+      {#if config}
+        <TtsTest active={active === engine} {config} {engine} {endpoint} {characters} paused={ttsPaused} />
+      {/if}
+    {/snippet}
+  <SettingsSection id="settings-tts" title="TTS（読み上げ）">
+    <div class="tts-compact">
+      <div class="field-row tts-setup">
+        <label for="tts-backend">バックエンド</label>
+        <span class="hint">既定（未割当コメント・手動読み上げ）</span>
+        <div class="tts-backend-controls">
+          <select id="tts-backend" value={ttsBackendValue} onchange={onTtsBackendChange}
+            onfocus={() => autoProbeTtsEngine(probeOk === false)} onpointerdown={() => autoProbeTtsEngine()} class="platform-select">
+            <option value="none">読み上げ無効（OFF）</option>
+            <option value="webSpeech">Web Speech（内蔵）</option>
+            <option value="assistantSeika">AssistantSeika</option>
+            <option value="bouyomi">棒読みちゃん</option>
+            <option value="voicevox">VOICEVOX 系(VOICEVOX / AivisSpeech)</option>
+            {#if showVoicevox && probeSpeakers.length > 0}
+              <optgroup label="VOICEVOX モデル">
+                {#each probeSpeakers as sp (sp.id)}
+                  <option value={`voicevox:${sp.id}`}>{speakerLabel(sp)}</option>
+                {/each}
+              </optgroup>
+            {/if}
+          </select>
+          {#if showVoicevox}
+          <button type="button" id="tts-voicevox-probe" class="export-btn"
+            onclick={() => runTtsProbe(false)} disabled={probing}>
+            接続・モデル取得
+          </button>
+          {/if}
+        </div>
+        {#if showVoicevox}
+        <p role="status" class="tts-probe-feedback"
+          class:tts-test-result--ok={probeOk === true}
+          class:tts-test-result--error={probeOk === false}>{probeMsg}</p>
+        {/if}
+        <div class="field-row">
+          <label for="tts-master-volume">読み上げ音量</label>
+          <input id="tts-master-volume" class="vol-slider" type="range" min="0" max="1" step="0.01"
+            value={draft.masterVolume} aria-valuetext={draft.volumePercent}
+            disabled={draft.volumeLocked}
+            onpointerdown={(e) => {
+              if (!draft.volumeLocked && e.button === 0) {
+                draggingVolume = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }
+            }}
+            onpointerup={finishVolumeDrag} onlostpointercapture={finishVolumeDrag} onblur={finishVolumeDrag}
+            oninput={(e) => draft.editVolume(e.currentTarget.valueAsNumber, 'settings', draggingVolume)} />
+          <span class="hint-inline">{draft.volumePercent}</span>
+        </div>
+        <fieldset class="tts-mascot-voices">
+          <legend>読み上げキャラクター</legend>
+          {#each characters as mascot (mascot.id)}
+            {@const { id, name } = mascot}
+            {@const slot = config.mascot.characters[id]}
+            {@const resolved = slotBackend(config.tts.backend, id, slot)}
+            <div data-tts-character={id}>
+              {#if mascot.id === 'yukari'}
+                <span class="character-name">{name}</span>
+              {:else}
+                <label class="tts-mascot-check">
+                  <input
+                    type="checkbox"
+                    class="chk"
+                    aria-label={mascot.name}
+                    checked={pendingMascot?.character === mascot.id ? pendingMascot.enabled : slot.enabled}
+                    onchange={(event) => toggleMascotEnabled(mascot.id, event.currentTarget.checked, true)}
+                    disabled={allFieldsLocked || !!pendingMascot}
+                  />
+                  {mascot.name}
+                </label>
+              {/if}
+              <label><span class="column-name">割当</span>
+                <select aria-label={name + 'の割当'} class="platform-select" id={'tts-assignment-' + id} value={slot.ttsBackend ?? ''}
+                  onchange={e => changeAssignment(id, e.currentTarget)}>
+                  <option value="">既定に従う（{names[slotBackend(config.tts.backend, id, {})]}）</option>
+                  {#each ['voicevox', 'bouyomi', 'assistantSeika', 'webSpeech'] as engine}
+                    <option value={engine}>{names[engine as Engine]}</option>
+                  {/each}
+                </select>
+                {#if !slot.enabled}<span class="hint">キャラ OFF 中</span>{/if}
+                {#if id === 'yukari' && resolved === 'voicevox'}
+                  <span class="hint">共通の話者を使います</span>
+                {:else if id !== 'yukari' && resolved === 'assistantSeika'}
+                  <span class="hint">共通の CID を使います</span>
+                {/if}
+              </label>
+              {#if mascot.id !== 'yukari' && showRowVoices}
+                {@const speakerId = slot.voicevoxSpeakerId ?? mascot.defaultSpeakerId}
+                {@const result = mascotProbeResults[mascot.id]}
+                {@const status = probingMascot === mascot.id ? '接続中…' : result?.speakerId === speakerId ? result.status : ''}
+                <label><span class="column-name">VOICEVOX 話者</span>
+                  <select class="platform-select row-voice" aria-label={`${mascot.name}のVOICEVOX話者`}
+                    bind:value={() => slot.voicevoxSpeakerId ?? null, (value) => {
+                      slot.voicevoxSpeakerId = value;
+                      delete backendMascotProbeResults[mascot.id];
+                      delete voicevoxMascotProbeResults[mascot.id];
+                    }}>
+                    <option value={null}>既定 (ID: {mascot.defaultSpeakerId})</option>
+                    {#if slot.voicevoxSpeakerId != null && !mascotSpeakers.some(sp => sp.id === speakerId)}
+                      <option value={speakerId}>設定済み (ID: {speakerId})</option>
+                    {/if}
+                    {#each mascotSpeakers as sp (sp.id)}
+                      <option value={sp.id}>{speakerLabel(sp)}</option>
+                    {/each}
+                  </select>
+                </label>
+                <button type="button" class="copy-btn row-probe" aria-label={`${mascot.name}の${engines.has('assistantSeika') ? 'VOICEVOX 話者確認' : '接続確認'}`}
+                  onclick={() => runTtsProbe(false, { id: mascot.id, speakerId })} disabled={probing}>
+                  接続確認
+                </button>
+                <span class="tts-mascot-probe-status" role="status" aria-label={`${mascot.name}の接続結果`}
+                  class:tts-test-result--ok={status === '接続OK'}
+                  class:tts-test-result--error={status === '話者なし' || status === '未接続'}>{status}</span>
+              {/if}
+            </div>
+          {/each}
+          <p class="hint">既定が VOICEVOX 系または棒読みちゃんの場合、ゆかりの「既定に従う」は AssistantSeika になります。</p>
+          {#if config.tts.backend === 'none' && engines.size}
+            <p role="status">読み上げは OFF です。割当は保存されますが、読み上げません。</p>
+          {/if}
+          {#if engines.has('bouyomi') && engines.size > 1}
+            <p>棒読みちゃんの発話は、ほかの音声と重なる場合があります。</p>
+          {/if}
+          {#if showRowVoices && voicevoxEngine === 'aivisSpeech'}
+            <p class="hint">キャラクター別の話者設定は VOICEVOX で使います。</p>
+          {/if}
+        </fieldset>
+        {#if errorEngine || (draft.invalid && draft.nativeGroup === 'tts')}
+          <div class="tts-error">
+            <span role="alert" id="tts-error">{errorEngine ? names[errorEngine] : '読み上げ'} の設定を確認してください。
+              {localError?.message ?? draft.invalid}
+              {#if errorEngine && !reachable}再選択して修正するか、変更を元に戻してください。{/if}
+            </span>
+            {#if reachable}<button type="button" class="copy-btn" onclick={revealError}>設定を確認</button>{/if}
+          </div>
+        {/if}
+      </div>
+
+      {#if mascotError}<p role="alert" class="save-warn">{mascotError}</p>{/if}
+      <div class="tts-control-panel">
+        <div class="field-row tts-control-row">
+          <button
+            type="button"
+            class="export-btn"
+            class:tts-paused={ttsPaused}
+            onclick={onToggleTtsPaused}
+            disabled={ttsControlBusy}
+          >
+            {ttsPaused ? '再開' : '一時停止'}
+          </button>
+          <button type="button" class="copy-btn" onclick={onClearTtsQueue} disabled={ttsControlBusy}>
+            キュー全消し
+          </button>
+          <button type="button" class="copy-btn" onclick={onSkipCurrentTts} disabled={ttsControlBusy}>
+            今のをスキップ
+          </button>
+          {#if ttsControlMsg}<span class="hint-inline">{ttsControlMsg}</span>{/if}
+        </div>
+        <p class="hint">
+          一時停止中に届いたコメントは読み上げず破棄します。キュー全消し/スキップは未送出キューとWeb Speechの現在発話を止めます。VOICEVOX 系と AssistantSeika は再生中・合成中の1件も止められます。棒読みちゃんは送信済みの1件をアプリ側からキャンセルできません。
+        </p>
+      </div>
+
+      <div class="field-row">
+        {#each config.channels as channel}
+          <button type="button" class="export-btn" onclick={() => channelEdit=channel}>{channel.identifier} の枠設定</button>
+        {/each}
+        <button type="button" class="export-btn" disabled={!!draft.busy || !!draft.blocked} aria-pressed={config.tts.enabled !== false} onclick={toggleReading}>読み上げ {config.tts.enabled === false ? 'OFF' : 'ON'}</button>
+        <button class="export-btn" type="button" aria-expanded={manualOpen} onclick={() => manualOpen=!manualOpen}>手動読み上げ</button>
+        {#if manualOpen}
+          <label>読み上げ文 <input class="id-input" bind:value={manualText} /></label>
+          <button class="export-btn" type="button" disabled={!manualText.trim()} onclick={manualSpeak}>読み上げ</button>
+        {/if}
+      </div>
+      {#if channelEdit}
+        <ChannelOverridesDialog channel={channelEdit} label={channelEdit.identifier} preview={config}
+          onclose={() => channelEdit=undefined}
+          onsaved={commit => applyCommit(commit.revision, () => { if(config) config.channels=commit.channels; })} />
+      {/if}
+      {#if tabbed}
+        <div class="engine-tabs" role="tablist" aria-label="読み上げエンジン">
+          {#each editable as engine, index (engine)}
+            <button type="button" role="tab" id={'tts-engine-tab-' + engine}
+              aria-controls={'tts-engine-panel-' + engine} aria-selected={active === engine}
+              aria-describedby={errorEngine === engine ? 'tts-error' : undefined}
+              tabindex={active === engine ? 0 : -1}
+              onclick={() => selected = engine} onkeydown={event => navigateEngine(event, index)}>
+              {names[engine]}
+              {#if errorEngine === engine}<span aria-hidden="true">要確認</span>{/if}
+            </button>
+          {/each}
+        </div>
+      {:else if !editable.length}
+        <p>{yukariSetup && engines.has('assistantSeika')
+          ? 'AssistantSeika はゆかりのセットアップで編集中です'
+          : '設定するエンジンがありません。既定を選ぶか、有効なキャラクターに割り当ててください。'}</p>
+      {/if}
+      {#each editable as engine (engine)}
+        <div data-tts-engine={engine} id={'tts-engine-panel-' + engine} hidden={engine !== active}
+          role={tabbed ? 'tabpanel' : undefined} aria-labelledby={tabbed ? 'tts-engine-tab-' + engine : undefined}>
+          {#if engine === 'bouyomi'}
+            <fieldset class="engine">
+              <legend>棒読みちゃん{#if errorEngine === engine} 要確認{/if}</legend>
+              <div class="field-row">
+                <label for="tts-bouyomi-host">ホスト</label>
+                <input id="tts-bouyomi-host" class="id-input" bind:value={config.tts.options.bouyomiHost} />
+                <label for="tts-bouyomi-port">ポート</label>
+                <input id="tts-bouyomi-port" type="number" class="num-input" min="1" max="65535" bind:value={config.tts.options.bouyomiPort} />
+              </div>
+              <div class="field-row">
+                <label for="bouyomi-voice">棒読みちゃん声質</label>
+                <input id="bouyomi-voice" type="number" step="1" min="-32768" max="32767" class="id-input" bind:value={config.tts.options.bouyomiVoice} placeholder="0 は棒読みちゃん既定" />
+              </div>
+              <div class="field-row bouyomi-path-row">
+                <label for="tts-bouyomi-path">棒読みちゃん.exe パス（自動起動）</label>
+                <input
+                  id="tts-bouyomi-path"
+                  type="text"
+                  bind:value={bouyomiPath}
+                  class="id-input path-input"
+                />
+              </div>
+              <p class="hint">指定すると起動時に未起動なら自動で立ち上げます（空欄なら手動起動）</p>
+              <div class="field-row">
+                <label for="tts-bouyomi-elevated">管理者として起動する</label>
+                <input
+                  id="tts-bouyomi-elevated"
+                  type="checkbox"
+                  bind:checked={bouyomiLaunchElevated}
+                  class="chk"
+                />
+                <span class="hint-inline">UAC確認が出ます</span>
+              </div>
+              <p class="hint">テスト読み上げでは自動起動しません。先に棒読みちゃんを起動してください。</p>
+              {@render testPanel('bouyomi', JSON.stringify([config.tts.options.bouyomiHost, config.tts.options.bouyomiPort]))}
+            </fieldset>
+          {:else if engine === 'assistantSeika'}
+            <SeikaSettings active={active === engine} bind:cidText bind:config bind:results={seikaSpeakers}
+              invalid={errorEngine === 'assistantSeika'} effectsInvalid={errorEngine === 'assistantSeika' && advancedError}>
+              {@render testPanel('assistantSeika', JSON.stringify([config?.tts.options.assistantSeikaUrl, config?.tts.options.assistantSeikaUsername]))}
+            </SeikaSettings>
+          {:else if engine === 'voicevox'}
+            <fieldset class="engine">
+              <legend>VOICEVOX / AivisSpeech{#if errorEngine === engine} 要確認{/if}</legend>
+              <div class="field-row">
+                <label for="tts-voicevox-engine">エンジン種別</label>
+                <select id="tts-voicevox-engine" bind:value={voicevoxEngine} onchange={onVoicevoxEngineChange} class="platform-select">
+                  <option value="voicevox">VOICEVOX</option>
+                  <option value="aivisSpeech">AivisSpeech</option>
+                </select>
+              </div>
+              {#if voicevoxEngine === 'voicevox'}
+              <div class="field-row">
+                <label for="tts-voicevox-auto-launch">起動時に VOICEVOX エンジンをバックグラウンド起動</label>
+                <input id="tts-voicevox-auto-launch" type="checkbox" bind:checked={voicevoxAutoLaunch} class="chk" />
+              </div>
+              {/if}
+              <div class="field-row">
+                <label for="tts-voicevox-url">{voicevoxEngine === 'voicevox' ? 'VOICEVOX' : 'AivisSpeech'} エンジン URL</label>
+                <input id="tts-voicevox-url" type="text" bind:value={voicevoxUrl} oninput={resetBackendProbe} class="id-input" />
+              </div>
+              {#if !showVoicevox}
+                <button type="button" class="export-btn panel-probe" onclick={() => runTtsProbe(false, undefined, true)} disabled={probing}>接続・話者取得</button>
+                <p role="status">{probeMsg}</p>
+              {/if}
+              {#if probeSpeakers.length > 0}
+              <div class="field-row">
+                <label for="tts-voicevox-speaker-select">話者一覧</label>
+                <select id="tts-voicevox-speaker-select" class="platform-select voice-select" bind:value={voicevoxSpeaker}>
+                  {#each probeSpeakers as sp (sp.id)}
+                    <option value={sp.id}>{speakerLabel(sp)}</option>
+                  {/each}
+                </select>
+              </div>
+              {/if}
+              <div class="field-row">
+                <label for="tts-voicevox-speaker">VOICEVOX 話者ID</label>
+                <input
+                  id="tts-voicevox-speaker"
+                  type="number"
+                  min="0"
+                  step="1"
+                  bind:value={voicevoxSpeaker}
+                  class="num-input"
+                />
+              </div>
+              <details>
+                <summary>詳細設定{#if errorEngine === 'voicevox' && advancedError} 要確認{/if}</summary>
+                <h4>音声パラメーター</h4>
+                {#each PARAM_LABELS as [key, label] (key)}
+                <div class="field-row">
+                  <label for={`tts-vv-${key}`}>{label}</label>
+                  <input
+                    id={`tts-vv-${key}`}
+                    type="number"
+                    min={PARAM_RANGES[key][0]}
+                    max={PARAM_RANGES[key][1]}
+                    step="0.01"
+                    placeholder="エンジン既定"
+                    bind:value={vvParams[key]}
+                    class="num-input"
+                  />
+                  <span class="hint-inline">{PARAM_RANGES[key][0]}〜{PARAM_RANGES[key][1]}。空欄でエンジン既定</span>
+                </div>
+                {/each}
+                {#if voicevoxEngine === 'aivisSpeech'}
+                <p class="hint">AivisSpeech では音高と抑揚を変えると音質が劣化することがあります。</p>
+                {/if}
+                <h4>自動加速</h4>
+                <div class="field-row">
+                  <label for="tts-auto-enabled">自動加速を有効化</label>
+                  <input id="tts-auto-enabled" type="checkbox" bind:checked={autoSpeedEnabled} class="chk" />
+                  <span class="hint-inline">VOICEVOX 系のみ。Web Speech と棒読みちゃんには効きません</span>
+                </div>
+                <div class="field-row">
+                  <label for="tts-auto-queue-threshold">待ち件数のしきい値</label>
+                  <input id="tts-auto-queue-threshold" type="number" min="0" max="500" step="1" bind:value={autoQueueThreshold} class="num-input" />
+                </div>
+                <div class="field-row">
+                  <label for="tts-auto-per-queued">1件あたりの加速</label>
+                  <input id="tts-auto-per-queued" type="number" min="0" max="1" step="0.01" bind:value={autoPerQueued} class="num-input" />
+                </div>
+                <div class="field-row">
+                  <label for="tts-auto-length-threshold">文字数のしきい値</label>
+                  <input id="tts-auto-length-threshold" type="number" min="0" max="1000" step="1" bind:value={autoLengthThreshold} class="num-input" />
+                  <span class="hint-inline">0 で文字数による加速なし</span>
+                </div>
+                <div class="field-row">
+                  <label for="tts-auto-per-ten-chars">10文字あたりの加速</label>
+                  <input id="tts-auto-per-ten-chars" type="number" min="0" max="1" step="0.01" bind:value={autoPerTenChars} class="num-input" />
+                </div>
+                <div class="field-row">
+                  <label for="tts-auto-max-speed">最大話速</label>
+                  <input id="tts-auto-max-speed" type="number" min="0.5" max="2" step="0.1" bind:value={autoMaxSpeed} class="num-input" />
+                </div>
+                <h4>待機上限</h4>
+                <div class="field-row">
+                  <label for="tts-queue-max-pending">最大待ち件数</label>
+                  <input id="tts-queue-max-pending" type="number" min="1" max="500" step="1" bind:value={queueMaxPending} class="num-input" />
+                  <span class="hint-inline">超えると古い順に捨てます</span>
+                </div>
+                <div class="field-row">
+                  <label for="tts-queue-max-wait">最大待ち時間(秒)</label>
+                  <input id="tts-queue-max-wait" type="number" min="0" max="86400" step="1" bind:value={queueMaxWaitSec} class="num-input" />
+                  <span class="hint-inline">0 で無制限</span>
+                </div>
+              </details>
+              {@render testPanel('voicevox', voicevoxEngine + voicevoxUrl)}
+            </fieldset>
+          {:else}
+            <fieldset class="engine">
+              <legend>Web Speech{#if errorEngine === engine} 要確認{/if}</legend>
+              <div class="field-row">
+                <label for="tts-web-rate">話速</label>
+                <input
+                  id="tts-web-rate"
+                  type="number"
+                  min="0.5"
+                  max="2"
+                  step="0.1"
+                  bind:value={webSpeechRate}
+                  class="num-input"
+                />
+              </div>
+              <div class="field-row">
+                <label for="tts-web-pitch">音程</label>
+                <input
+                  id="tts-web-pitch"
+                  type="number"
+                  min="0"
+                  max="2"
+                  step="0.1"
+                  bind:value={webSpeechPitch}
+                  class="num-input"
+                />
+              </div>
+              <div class="field-row">
+                <label for="tts-web-volume">音量の基準値</label>
+                <input
+                  id="tts-web-volume"
+                  type="number"
+                  min="0"
+                  max="1"
+                  step="0.1"
+                  bind:value={webSpeechVolume}
+                  class="num-input"
+                />
+              </div>
+              <div class="field-row">
+                <label for="tts-web-voice">Web Speech 音声</label>
+                <select id="tts-web-voice" bind:value={webSpeechVoice} class="platform-select voice-select">
+                  <option value="">ブラウザ既定</option>
+                  {#if webSpeechVoice && !speechVoices.some(v => v.name === webSpeechVoice)}
+                    <option value={webSpeechVoice}>{webSpeechVoice}</option>
+                  {/if}
+                  {#each speechVoices as voice (voice.voiceURI)}
+                    <option value={voice.name}>{voice.name}{voice.lang ? ` (${voice.lang})` : ''}</option>
+                  {/each}
+                </select>
+              </div>
+              {@render testPanel('webSpeech')}
+            </fieldset>
+          {/if}
+        </div>
+      {/each}
+    </div>
+
+    <div class="field-row">
+      <label for="tts-max-length">最大読み上げ文字数</label>
+      <input
+        id="tts-max-length"
+        type="number"
+        min="0"
+        step="1"
+        bind:value={maxLength}
+        class="num-input"
+      />
+      <span class="hint-inline">（0で無制限）</span>
+    </div>
+
+    <div class="field-row">
+      <label for="read-name">投稿者名も読み上げる</label>
+      <input id="read-name" type="checkbox" bind:checked={readName} class="chk" />
+      <span class="hint-inline">OFFでコメント本文のみ読み上げ</span>
+    </div>
+    <div class="field-row">
+      <label for="strip-emoji">絵文字を除去</label>
+      <input id="strip-emoji" type="checkbox" bind:checked={stripEmoji} class="chk" />
+    </div>
+    <div class="field-row">
+      <label for="tts-zundamon-style">ずんだもん語尾に変換</label>
+      <input id="tts-zundamon-style" type="checkbox" bind:checked={zundamonStyle} class="chk" aria-describedby="tts-zundamon-style-hint" />
+      <span id="tts-zundamon-style-hint" class="hint-inline">ずんだもんが担当するコメント本文に適用します。全員 OFF のときは従来どおり全コメントが対象です。</span>
+    </div>
+
+    <div class="field-row">
+      <label for="tts-name-format">名前の読み方</label>
+      <input id="tts-name-format" type="text" bind:value={nameFormat} class="id-input" placeholder="{'{name}'}" />
+      <span class="hint-inline">{'{name}'}=表示名(ニックネーム優先) / {'{rawName}'}=元の名前 / {'{label}'}=ラベル。例: {'{name}さん'}</span>
+    </div>
+    <div class="field-row">
+      <label for="tts-template-all">テンプレート全体</label>
+      <input id="tts-template-all" type="text" bind:value={templateAll} class="id-input" placeholder="{'{name} {text}'}" />
+    </div>
+    {#each READ_KIND_LABELS as [key, label] (key)}
+    <div class="field-row">
+      <label class="kind-check"><input id={`tts-template-on-${key}`} type="checkbox" bind:checked={templateOn[key]} class="chk" /> {label}を個別に指定</label>
+      <input
+        id={`tts-template-${key}`}
+        type="text"
+        bind:value={templateText[key]}
+        disabled={!templateOn[key]}
+        class="id-input"
+        placeholder="{'{name} {text}'}"
+      />
+    </div>
+    {/each}
+    <p class="hint">
+      {'{name}'}=名前の読み方を適用した結果 / {'{text}'}=整形済みの本文 / {'{paidText}'}=スパチャ等の金額表記。展開結果が空なら読みません。
+    </p>
+    <div class="field-row">
+      <label for="tts-exclude-users">読み上げ除外ユーザー</label>
+      <textarea id="tts-exclude-users" rows="3" bind:value={excludeUsersText} class="id-input"></textarea>
+      <span class="hint-inline">1行1件</span>
+    </div>
+    <div class="field-row">
+      <span class="kinds-label">読み上げる種別</span>
+      {#each READ_KIND_LABELS as [key, label] (key)}
+        <label class="kind-check"><input type="checkbox" bind:checked={readKinds[key]} class="chk" /> {label}</label>
+      {/each}
+    </div>
+    <div class="field-row">
+      <label for="tts-skip-commands">コマンドを読まない</label>
+      <input id="tts-skip-commands" type="checkbox" bind:checked={skipCommands} class="chk" />
+      <span class="hint-inline">「!」で始まるコメントをスキップ</span>
+    </div>
+
+    <fieldset class="dict-editor" disabled={configSync.importing === 'ttsDictionary'} aria-label="読み上げ辞書"
+      aria-describedby={draft.invalidPath === 'tts.options.dictionary' ? 'dictionary-preview-error' : undefined}>
+      {#if draft.invalidPath === 'tts.options.dictionary'}
+        <p id="dictionary-preview-error" class="save-warn">置換前後の文字と正規表現を確認してください。</p>
+      {/if}
+      <div class="dict-header">
+        <span>読み上げ辞書</span>
+        <button type="button" class="copy-btn" onclick={addTtsDictionaryEntry} disabled={ttsDictionary.length >= 1000}>行追加</button>
+      </div>
+      <span id="dictionary-field-error" hidden>200文字以内で入力してください</span>
+      {#if ttsDictionary.length === 0}
+        <p class="hint">置換前と置換後を入力すると、読み上げ本文だけに上から順に適用されます。</p>
+      {/if}
+      {#each ttsDictionary as entry, index (entry)}
+        {@const fromTooLong = Array.from(entry.from).length > 200}
+        {@const toTooLong = Array.from(entry.to).length > 200}
+        <div class="dict-row">
+          <label for={`tts-dict-from-${index}`} class="dict-label">from</label>
+          <input
+            id={`tts-dict-from-${index}`}
+            type="text"
+            bind:value={entry.from}
+            class="id-input dict-input"
+            aria-invalid={fromTooLong}
+            aria-describedby={fromTooLong ? 'dictionary-field-error' : undefined}
+            title={fromTooLong ? '200文字以内で入力してください' : undefined}
+            placeholder="置換前"
+          />
+          <label for={`tts-dict-to-${index}`} class="dict-label">to</label>
+          <input
+            id={`tts-dict-to-${index}`}
+            type="text"
+            bind:value={entry.to}
+            class="id-input dict-input"
+            aria-invalid={toTooLong}
+            aria-describedby={toTooLong ? 'dictionary-field-error' : undefined}
+            title={toTooLong ? '200文字以内で入力してください' : undefined}
+            placeholder="置換後"
+          />
+          <label class="kind-check"><input type="checkbox" bind:checked={entry.regex} class="chk" /> 正規表現</label>
+          <button type="button" class="copy-btn dict-delete" onclick={() => removeTtsDictionaryEntry(index)}>削除</button>
+        </div>
+      {/each}
+    </fieldset>
+    <TtsDictionaryPortability
+      disabled={allFieldsLocked || configSync.reloadRequired}
+      hasDictionaryEdits={hasTtsDictionaryEdits}
+      onImported={onTtsDictionaryImported}
+    />
+  </SettingsSection>
+  {/if}
+
   <SettingsSection id="settings-appearance" title="外観">
     <div class="field-row">
       <label for="appearance-theme">テーマ</label>
@@ -1955,7 +2756,6 @@
     {/if}
   </SettingsSection>
 
-  <!-- ── TTS ── -->
   {#if config}
   <SettingsSection id="settings-test" title="テスト">
     <div class="field-row">
@@ -2136,7 +2936,7 @@
       chat:edit 権限付きOAuthトークンと送信に使うユーザー名を設定します。
     </p>
     <div class="field-row">
-      <label for="cred-twitch-username">Twitch ユーザー名</label>
+      <label for="cred-twitch-username">Twitch アカウント名</label>
       <input
         id="cred-twitch-username"
         type="text"
@@ -2363,342 +3163,6 @@
 
   <fieldset class="settings-fields" disabled={allFieldsLocked}>
   {#if config}
-  <SettingsSection id="settings-tts" title="TTS（読み上げ）">
-    <div class="field-row">
-      <label for="tts-backend">バックエンド</label>
-      <select id="tts-backend" bind:value={config.tts.backend} class="platform-select">
-        <option value="none">読み上げOFF</option>
-        <option value="webSpeech">Web Speech（内蔵）</option>
-        <option value="bouyomi">棒読みちゃん</option>
-        <option value="voicevox">VOICEVOX 系(VOICEVOX / AivisSpeech)</option>
-      </select>
-    </div>
-
-    <div class="tts-control-panel">
-      <div class="field-row tts-control-row">
-        <button
-          type="button"
-          class="export-btn"
-          class:tts-paused={ttsPaused}
-          onclick={onToggleTtsPaused}
-          disabled={ttsControlBusy}
-        >
-          {ttsPaused ? '再開' : '一時停止'}
-        </button>
-        <button type="button" class="copy-btn" onclick={onClearTtsQueue} disabled={ttsControlBusy}>
-          キュー全消し
-        </button>
-        <button type="button" class="copy-btn" onclick={onSkipCurrentTts} disabled={ttsControlBusy}>
-          今のをスキップ
-        </button>
-        {#if ttsControlMsg}<span class="hint-inline">{ttsControlMsg}</span>{/if}
-      </div>
-      <p class="hint">
-        一時停止中に届いたコメントは読み上げず破棄します。キュー全消し/スキップは未送出キューとWeb Speechの現在発話を止めます。VOICEVOX 系は再生中・合成中の1件も止められます。棒読みちゃんは送信済みの1件をアプリ側からキャンセルできません。
-      </p>
-    </div>
-
-    {#if config.tts.backend === 'bouyomi'}
-    <div class="field-row bouyomi-path-row">
-      <label for="tts-bouyomi-path">棒読みちゃん.exe パス（自動起動）</label>
-      <input
-        id="tts-bouyomi-path"
-        type="text"
-        bind:value={bouyomiPath}
-        class="id-input path-input"
-      />
-    </div>
-    <p class="hint">指定すると起動時に未起動なら自動で立ち上げます（空欄なら手動起動）</p>
-    <div class="field-row">
-      <label for="tts-bouyomi-elevated">管理者として起動する</label>
-      <input
-        id="tts-bouyomi-elevated"
-        type="checkbox"
-        bind:checked={bouyomiLaunchElevated}
-        class="chk"
-      />
-      <span class="hint-inline">UAC確認が出ます</span>
-    </div>
-    <p class="hint">環境によっては棒読みちゃんの自動起動に管理者権限が必要です。</p>
-    <div class="field-row">
-      <button type="button" class="export-btn" onclick={onTestTts} disabled={testingTts}>
-        {testingTts ? 'テスト中...' : 'テスト読み上げ'}
-      </button>
-    </div>
-    {#if testTtsMsg}
-      <p
-        class="tts-test-result"
-        class:tts-test-result--ok={testTtsOk === true}
-        class:tts-test-result--error={testTtsOk === false}
-      >
-        {testTtsMsg}
-      </p>
-    {/if}
-    {/if}
-
-    {#if config.tts.backend === 'voicevox'}
-    <div class="field-row">
-      <label for="tts-voicevox-engine">エンジン種別</label>
-      <select id="tts-voicevox-engine" bind:value={voicevoxEngine} onchange={onVoicevoxEngineChange} class="platform-select">
-        <option value="voicevox">VOICEVOX</option>
-        <option value="aivisSpeech">AivisSpeech</option>
-      </select>
-    </div>
-    <div class="field-row">
-      <label for="tts-voicevox-url">エンジン URL</label>
-      <input id="tts-voicevox-url" type="text" bind:value={voicevoxUrl} oninput={() => { probeSeq++; probing = false; probeSpeakers = []; probeMsg = ''; }} class="id-input" />
-    </div>
-    <div class="field-row">
-      <button type="button" id="tts-voicevox-probe" class="export-btn" onclick={onProbeTtsEngine} disabled={probing}>
-        {probing ? '接続中...' : '接続テスト'}
-      </button>
-    </div>
-    {#if probeMsg}
-      <p
-        class="tts-test-result"
-        class:tts-test-result--ok={probeOk === true}
-        class:tts-test-result--error={probeOk === false}
-      >
-        {probeMsg}
-      </p>
-    {/if}
-    {#if probeSpeakers.length > 0}
-    <div class="field-row">
-      <label for="tts-voicevox-speaker-select">話者一覧</label>
-      <select id="tts-voicevox-speaker-select" class="platform-select voice-select" bind:value={voicevoxSpeaker}>
-        {#each probeSpeakers as sp (sp.id)}
-          <option value={sp.id}>{speakerLabel(sp)}</option>
-        {/each}
-      </select>
-    </div>
-    {/if}
-    <div class="field-row">
-      <label for="tts-voicevox-speaker">VOICEVOX 話者ID</label>
-      <input
-        id="tts-voicevox-speaker"
-        type="number"
-        min="0"
-        step="1"
-        bind:value={voicevoxSpeaker}
-        class="num-input"
-      />
-    </div>
-    {#each PARAM_LABELS as [key, label] (key)}
-    <div class="field-row">
-      <label for={`tts-vv-${key}`}>{label}</label>
-      <input
-        id={`tts-vv-${key}`}
-        type="number"
-        min={PARAM_RANGES[key][0]}
-        max={PARAM_RANGES[key][1]}
-        step="0.01"
-        placeholder="エンジン既定"
-        bind:value={vvParams[key]}
-        class="num-input"
-      />
-      <span class="hint-inline">{PARAM_RANGES[key][0]}〜{PARAM_RANGES[key][1]}。空欄でエンジン既定</span>
-    </div>
-    {/each}
-    {#if voicevoxEngine === 'aivisSpeech'}
-    <p class="hint">AivisSpeech では音高と抑揚を変えると音質が劣化することがあります。</p>
-    {/if}
-    <h4>自動加速(VOICEVOX 系のみ)</h4>
-    <div class="field-row">
-      <label for="tts-auto-enabled">自動加速を有効化</label>
-      <input id="tts-auto-enabled" type="checkbox" bind:checked={autoSpeedEnabled} class="chk" />
-      <span class="hint-inline">VOICEVOX 系のみ。Web Speech と棒読みちゃんには効きません</span>
-    </div>
-    <div class="field-row">
-      <label for="tts-auto-queue-threshold">待ち件数のしきい値</label>
-      <input id="tts-auto-queue-threshold" type="number" min="0" max="500" step="1" bind:value={autoQueueThreshold} class="num-input" />
-    </div>
-    <div class="field-row">
-      <label for="tts-auto-per-queued">1件あたりの加速</label>
-      <input id="tts-auto-per-queued" type="number" min="0" max="1" step="0.01" bind:value={autoPerQueued} class="num-input" />
-    </div>
-    <div class="field-row">
-      <label for="tts-auto-length-threshold">文字数のしきい値</label>
-      <input id="tts-auto-length-threshold" type="number" min="0" max="1000" step="1" bind:value={autoLengthThreshold} class="num-input" />
-      <span class="hint-inline">0 で文字数による加速なし</span>
-    </div>
-    <div class="field-row">
-      <label for="tts-auto-per-ten-chars">10文字あたりの加速</label>
-      <input id="tts-auto-per-ten-chars" type="number" min="0" max="1" step="0.01" bind:value={autoPerTenChars} class="num-input" />
-    </div>
-    <div class="field-row">
-      <label for="tts-auto-max-speed">最大速度</label>
-      <input id="tts-auto-max-speed" type="number" min="0.5" max="2" step="0.1" bind:value={autoMaxSpeed} class="num-input" />
-    </div>
-    <h4>待機上限</h4>
-    <div class="field-row">
-      <label for="tts-queue-max-pending">最大待ち件数</label>
-      <input id="tts-queue-max-pending" type="number" min="1" max="500" step="1" bind:value={queueMaxPending} class="num-input" />
-      <span class="hint-inline">超えると古い順に捨てます</span>
-    </div>
-    <div class="field-row">
-      <label for="tts-queue-max-wait">最大待ち時間(秒)</label>
-      <input id="tts-queue-max-wait" type="number" min="0" max="86400" step="1" bind:value={queueMaxWaitSec} class="num-input" />
-      <span class="hint-inline">0 で無制限</span>
-    </div>
-    {/if}
-
-    {#if config.tts.backend === 'webSpeech'}
-    <div class="field-row">
-      <label for="tts-web-rate">速度</label>
-      <input
-        id="tts-web-rate"
-        type="number"
-        min="0.5"
-        max="2"
-        step="0.1"
-        bind:value={webSpeechRate}
-        class="num-input"
-      />
-    </div>
-    <div class="field-row">
-      <label for="tts-web-pitch">音程</label>
-      <input
-        id="tts-web-pitch"
-        type="number"
-        min="0"
-        max="2"
-        step="0.1"
-        bind:value={webSpeechPitch}
-        class="num-input"
-      />
-    </div>
-    <div class="field-row">
-      <label for="tts-web-volume">音量</label>
-      <input
-        id="tts-web-volume"
-        type="number"
-        min="0"
-        max="1"
-        step="0.1"
-        bind:value={webSpeechVolume}
-        class="num-input"
-      />
-    </div>
-    <div class="field-row">
-      <label for="tts-web-voice">声</label>
-      <select id="tts-web-voice" bind:value={webSpeechVoice} class="platform-select voice-select">
-        <option value="">ブラウザ既定</option>
-        {#each speechVoices as voice (voice.voiceURI)}
-          <option value={voice.name}>{voice.name}{voice.lang ? ` (${voice.lang})` : ''}</option>
-        {/each}
-      </select>
-    </div>
-    {/if}
-
-    <div class="field-row">
-      <label for="tts-max-length">最大読み上げ文字数</label>
-      <input
-        id="tts-max-length"
-        type="number"
-        min="0"
-        step="1"
-        bind:value={maxLength}
-        class="num-input"
-      />
-      <span class="hint-inline">（0で無制限）</span>
-    </div>
-
-    <div class="field-row">
-      <label for="read-name">ユーザー名も読み上げる</label>
-      <input id="read-name" type="checkbox" bind:checked={readName} class="chk" />
-      <span class="hint-inline">OFFでコメント本文のみ読み上げ</span>
-    </div>
-    <div class="field-row">
-      <label for="strip-emoji">絵文字を除去</label>
-      <input id="strip-emoji" type="checkbox" bind:checked={stripEmoji} class="chk" />
-    </div>
-
-    <div class="field-row">
-      <label for="tts-name-format">名前の読み方</label>
-      <input id="tts-name-format" type="text" bind:value={nameFormat} class="id-input" placeholder="{'{name}'}" />
-      <span class="hint-inline">{'{name}'}=表示名(ニックネーム優先) / {'{rawName}'}=元の名前 / {'{label}'}=ラベル。例: {'{name}さん'}</span>
-    </div>
-    <div class="field-row">
-      <label for="tts-template-all">テンプレート全体</label>
-      <input id="tts-template-all" type="text" bind:value={templateAll} class="id-input" placeholder="{'{name} {text}'}" />
-    </div>
-    {#each READ_KIND_LABELS as [key, label] (key)}
-    <div class="field-row">
-      <label class="kind-check"><input id={`tts-template-on-${key}`} type="checkbox" bind:checked={templateOn[key]} class="chk" /> {label}を個別に指定</label>
-      <input
-        id={`tts-template-${key}`}
-        type="text"
-        bind:value={templateText[key]}
-        disabled={!templateOn[key]}
-        class="id-input"
-        placeholder="{'{name} {text}'}"
-      />
-    </div>
-    {/each}
-    <p class="hint">
-      {'{name}'}=名前の読み方を適用した結果 / {'{text}'}=整形済みの本文 / {'{paidText}'}=スパチャ等の金額表記。展開結果が空なら読みません。
-    </p>
-    <div class="field-row">
-      <label for="tts-exclude-users">読み上げ除外ユーザー</label>
-      <textarea id="tts-exclude-users" rows="3" bind:value={excludeUsersText} class="id-input"></textarea>
-      <span class="hint-inline">1行1件</span>
-    </div>
-    <div class="field-row">
-      <span class="kinds-label">読み上げる種別</span>
-      {#each READ_KIND_LABELS as [key, label] (key)}
-        <label class="kind-check"><input type="checkbox" bind:checked={readKinds[key]} class="chk" /> {label}</label>
-      {/each}
-    </div>
-    <div class="field-row">
-      <label for="tts-skip-commands">コマンドを読まない</label>
-      <input id="tts-skip-commands" type="checkbox" bind:checked={skipCommands} class="chk" />
-      <span class="hint-inline">「!」で始まるコメントをスキップ</span>
-    </div>
-
-    <fieldset class="dict-editor" disabled={configSync.importing === 'ttsDictionary'} aria-label="読み上げ辞書">
-      <div class="dict-header">
-        <span>読み上げ辞書</span>
-        <button type="button" class="copy-btn" onclick={addTtsDictionaryEntry} disabled={ttsDictionary.length >= 1000}>行追加</button>
-      </div>
-      {#if ttsDictionary.length === 0}
-        <p class="hint">置換前と置換後を入力すると、読み上げ本文だけに上から順に適用されます。</p>
-      {/if}
-      {#each ttsDictionary as entry, index (entry)}
-        {@const fromTooLong = Array.from(entry.from).length > 200}
-        {@const toTooLong = Array.from(entry.to).length > 200}
-        <div class="dict-row">
-          <label for={`tts-dict-from-${index}`} class="dict-label">from</label>
-          <input
-            id={`tts-dict-from-${index}`}
-            type="text"
-            bind:value={entry.from}
-            class="id-input dict-input"
-            aria-invalid={fromTooLong}
-            title={fromTooLong ? '200文字以内で入力してください' : undefined}
-            placeholder="置換前"
-          />
-          <label for={`tts-dict-to-${index}`} class="dict-label">to</label>
-          <input
-            id={`tts-dict-to-${index}`}
-            type="text"
-            bind:value={entry.to}
-            class="id-input dict-input"
-            aria-invalid={toTooLong}
-            title={toTooLong ? '200文字以内で入力してください' : undefined}
-            placeholder="置換後"
-          />
-          <label class="kind-check"><input type="checkbox" bind:checked={entry.regex} class="chk" /> 正規表現</label>
-          <button type="button" class="copy-btn dict-delete" onclick={() => removeTtsDictionaryEntry(index)}>削除</button>
-        </div>
-      {/each}
-    </fieldset>
-    <TtsDictionaryPortability
-      disabled={allFieldsLocked || configSync.reloadRequired}
-      hasDictionaryEdits={hasTtsDictionaryEdits}
-      onImported={onTtsDictionaryImported}
-    />
-  </SettingsSection>
-
   <SettingsSection id="settings-comment-log" title="コメントログ">
     <div class="field-row">
       <label for="log-enabled">ログを保存する</label>
@@ -2789,6 +3253,12 @@
 
   <SettingsSection id="settings-obs" title="OBSオーバーレイ URL">
     <div class="field-row">
+      <label for="obs-port">OBS 待受ポート（保存後に反映）</label>
+      <input class="num-input" id="obs-port" type="number" min="1024" max="65535" step="1"
+        bind:value={config.obs.port} aria-invalid={draft.portInvalid} aria-describedby="obs-port-error" />
+      <span id="obs-port-error">{draft.portInvalid ? '1024〜65535 の整数を入力してください' : ''}</span>
+    </div>
+    <div class="field-row">
       <label for="obs-template">テンプレート</label>
       <input
         id="obs-template"
@@ -2834,8 +3304,9 @@
       <input
         id="obs-ttl-seconds"
         type="number"
-        min="1"
-        step="1"
+        min="0.5"
+        max="600"
+        step="0.001"
         bind:value={obsTtlSeconds}
         class="num-input"
       />
@@ -2888,7 +3359,7 @@
     </div>
     <div id="settings-obs-template-editor" class="template-editor-wrap">
       <h3>OBSテンプレート編集</h3>
-      <TemplateEditor obsPort={config.obs.port} currentTemplate={config.obs.template} {onTemplatesChange} />
+      <TemplateEditor obsPort={draft.saved?.obs.port ?? config.obs.port} currentTemplate={config.obs.template} {onTemplatesChange} />
     </div>
   </SettingsSection>
 
@@ -2900,7 +3371,7 @@
     </div>
     <div class="field-row">
       <label for="goals-show-in-app">アプリ内にも表示</label>
-      <input id="goals-show-in-app" type="checkbox" bind:checked={config.goals.showInApp} class="chk" />
+      <input id="goals-show-in-app" type="checkbox" checked={config.goals.showInApp} onchange={changeGoals} class="chk" />
     </div>
     <div class="field-row">
       <label for="goals-layout">OBSでの並び方</label>
@@ -3324,7 +3795,7 @@
         <span class="hint-inline">正規表現可</span>
       </div>
       {#if ngWords.length === 0}
-        <p class="mod-empty">未登録</p>
+        <p class="mod-empty">登録はありません</p>
       {/if}
       {#each ngWords as entry, index (entry)}
         <div class="mod-entry-row">
@@ -3354,7 +3825,7 @@
         <span class="hint-inline">1行1ID</span>
       </div>
       {#if ngUsers.length === 0}
-        <p class="mod-empty">未登録</p>
+        <p class="mod-empty">登録はありません</p>
       {/if}
       {#each ngUsers as entry, index (entry)}
         <div class="mod-entry-row">
@@ -3384,7 +3855,7 @@
         <span class="hint-inline">ユーザー名またはキーワード</span>
       </div>
       {#if highlights.length === 0}
-        <p class="mod-empty">未登録</p>
+        <p class="mod-empty">登録はありません</p>
       {/if}
       {#each highlights as entry, index (entry)}
         <div class="mod-entry-row">
@@ -3408,37 +3879,46 @@
       </div>
     </div>
 
+    {#if draft.invalidPath.startsWith('moderation.')}
+      <p id="moderation-preview-error" class="save-warn">変更した正規表現を確認してください。</p>
+    {/if}
     <details class="mod-bulk-editor">
       <summary>一括編集（上級者向け）</summary>
 
       <h3>NGワード <span class="hint-inline">（1行1語、正規表現可）</span></h3>
       <textarea
-        value={ngWords.join('\n')}
+        aria-invalid={draft.invalidPath === 'moderation.ngWords'}
+        aria-describedby={draft.invalidPath === 'moderation.ngWords' ? 'moderation-preview-error' : undefined}
+        value={bulk.ngWords ?? ngWords.join('\n')}
         rows={4}
         class="mod-area"
         placeholder="NG word&#10;bad_word"
         aria-label="NGワードを一括編集"
-        onblur={syncNgWordsFromTextarea}
+        oninput={syncNgWordsFromTextarea} onblur={() => delete bulk.ngWords}
       ></textarea>
 
       <h3>NGユーザー <span class="hint-inline">（1行1ID）</span></h3>
       <textarea
-        value={ngUsers.join('\n')}
+        aria-invalid={draft.invalidPath === 'moderation.ngUsers'}
+        aria-describedby={draft.invalidPath === 'moderation.ngUsers' ? 'moderation-preview-error' : undefined}
+        value={bulk.ngUsers ?? ngUsers.join('\n')}
         rows={3}
         class="mod-area"
         placeholder="username123"
         aria-label="NGユーザーを一括編集"
-        onblur={syncNgUsersFromTextarea}
+        oninput={syncNgUsersFromTextarea} onblur={() => delete bulk.ngUsers}
       ></textarea>
 
       <h3>ハイライト <span class="hint-inline">（ユーザー名またはキーワード）</span></h3>
       <textarea
-        value={highlights.join('\n')}
+        aria-invalid={draft.invalidPath === 'moderation.highlights'}
+        aria-describedby={draft.invalidPath === 'moderation.highlights' ? 'moderation-preview-error' : undefined}
+        value={bulk.highlights ?? highlights.join('\n')}
         rows={3}
         class="mod-area"
         placeholder="!command&#10;favorite_user"
         aria-label="ハイライトを一括編集"
-        onblur={syncHighlightsFromTextarea}
+        oninput={syncHighlightsFromTextarea} onblur={() => delete bulk.highlights}
       ></textarea>
     </details>
 
@@ -3447,7 +3927,15 @@
     </fieldset>
     <ModerationPortability
       onImported={(commit) => {
-        applyCommit(commit.revision, () => applyModerationConfig(commit.moderation));
+        applyCommit(commit.revision, () => {
+          const confirmed = draft.saved?.moderation;
+          const rules = commit.moderation;
+          applyModerationConfig({
+            ngWords: same(confirmed?.ngWords, rules.ngWords) ? ngWords : rules.ngWords,
+            ngUsers: same(confirmed?.ngUsers, rules.ngUsers) ? ngUsers : rules.ngUsers,
+            highlights: same(confirmed?.highlights, rules.highlights) ? highlights : rules.highlights,
+          });
+        });
         return reloadConfig('moderation');
       }}
       disabled={saving || allFieldsLocked}
@@ -3481,7 +3969,6 @@
         type="checkbox"
         bind:checked={config.ui.notifySound}
         class="chk"
-        onchange={() => setNotify(config!.ui.notifySound, config!.ui.notifyVolume)}
       />
     </div>
     <div class="field-row">
@@ -3495,13 +3982,11 @@
         bind:value={config.ui.notifyVolume}
         class="vol-slider"
         disabled={!config.ui.notifySound}
-        oninput={() => setNotify(config!.ui.notifySound, config!.ui.notifyVolume)}
       />
       <span class="hint-inline">{Math.round(config.ui.notifyVolume * 100)}%</span>
     </div>
     <SoundEffectsSettings
       bind:value={config.soundEffects}
-      onVolume={(volume) => store.setSoundVolume(volume)}
     />
   </SettingsSection>
 
@@ -3558,7 +4043,7 @@
   <!-- ── Save ── -->
   {#if config || (configSync.reloadRequired && focus !== 'all')}
   <div class="save-row">
-    <button class="save-btn" onclick={onSave} disabled={!config || saving || !!saveBlockedReason}>
+    <button class="save-btn" onclick={onSave} disabled={!config || saving || (draft.mascotPreview && !draft.dirty) || draft.volumePending || !!saveBlockedReason || !!draft.busy || !!draft.invalid || !!draft.oauthError}>
       {saving ? '保存中...' : '設定を保存'}
     </button>
     {#if saveBlockedReason}
@@ -3566,6 +4051,8 @@
       {#if configSync.reloadRequired && focus !== 'all'}
         <button class="save-btn" onclick={reloadImportedConfig} disabled={manualReloadDisabled}>設定を再読み込み</button>
       {/if}
+    {:else if draft.invalid || draft.oauthError}
+      <span class="save-warn">{draft.invalid || draft.oauthError}</span>
     {:else if saveMsg}
       <span class={saveWarned ? 'save-warn' : 'save-ok'}>{saveMsg}</span>
     {/if}
@@ -3577,10 +4064,30 @@
 
 <style>
   .settings {
+    --settings-select-scheme: dark;
+    --settings-select-bg: var(--bg-secondary, #252525);
+    --settings-select-text: var(--text, #e0e0e0);
     padding: 12px 16px;
     overflow-y: auto;
     height: 100%;
     box-sizing: border-box;
+  }
+
+  .settings[data-theme='light'] {
+    --settings-select-scheme: light;
+    --settings-select-bg: var(--bg-secondary, #fff);
+    --settings-select-text: var(--text, #20242a);
+    --settings-mascot-check-text: #4a5568;
+    --settings-mascot-check-hover: rgba(0,0,0,0.05);
+    --settings-mascot-check-ring: #1976d2;
+  }
+
+  .settings :global(select),
+  .settings :global(option),
+  .settings :global(optgroup) {
+    color-scheme: var(--settings-select-scheme);
+    background-color: var(--settings-select-bg);
+    color: var(--settings-select-text);
   }
 
   .settings-fields { display: contents; }
@@ -3645,12 +4152,15 @@
   .achievements-wrap :global(#settings-achievements > h3) { display: none; }
 
   .platform-select, .id-input, .obs-input, .num-input {
-    background: rgba(255,255,255,0.07);
     border: 1px solid rgba(255,255,255,0.12);
     border-radius: 4px;
-    color: #e0e0e0;
     padding: 5px 8px;
     font-size: 13px;
+  }
+
+  .id-input, .obs-input, .num-input {
+    background: rgba(255,255,255,0.07);
+    color: #e0e0e0;
   }
 
 	  .platform-select { flex-shrink: 0; }
@@ -4011,6 +4521,124 @@
     min-width: auto;
   }
 
+  /* Native Windows file inputs otherwise widen the dictionary grid at 320px. */
+  .settings :global(#settings-tts .portability fieldset) { grid-template-columns: minmax(0, 1fr); }
+  .settings :global(#settings-tts .portability input) { min-width: 0; max-width: 100%; box-sizing: border-box; }
+
+  .engine, .tts-mascot-voices {
+    min-width: 0;
+    margin: 12px 0;
+    padding: 12px;
+    border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-radius: 6px;
+  }
+  .engine legend, .tts-mascot-voices legend { font-weight: 600; padding-inline: 8px; }
+  .tts-compact {
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    color: var(--settings-select-text);
+  }
+  .tts-compact .field-row { gap: 8px; min-width: 0; }
+  .tts-compact label { min-width: 0; color: inherit; font-size: 14px; }
+  .settings[data-theme] .tts-compact :is(.hint, .hint-inline),
+  .settings .tts-compact :is(.tts-probe-feedback, .tts-mascot-probe-status) {
+    font-size: 13px;
+    color: var(--settings-mascot-check-text, #ccc);
+  }
+  .tts-compact :is(button,select,input:not([type=checkbox]),summary) {
+    min-height: 44px;
+    min-width: 44px;
+    max-width: 100%;
+    box-sizing: border-box;
+    font-size: 14px;
+  }
+  .settings .tts-compact :is(select,input:not([type=checkbox]),.copy-btn,.export-btn) {
+    border: 1px solid color-mix(in srgb, var(--settings-select-text) 60%, transparent);
+  }
+  .settings .tts-compact :global(button:is(:disabled,[aria-disabled=true])) {
+    opacity: 1;
+    background: transparent;
+    color: var(--settings-mascot-check-text, #ccc);
+    border-style: dashed;
+    cursor: default;
+  }
+  .settings .tts-compact :global([aria-invalid=true][id]) { border-color: var(--tts-error, #ef9a9a); }
+  .settings[data-theme='light'] .tts-compact { --tts-error: #a62222; }
+  .tts-compact :focus-visible {
+    outline: 2px solid var(--settings-select-text);
+    outline-offset: 2px;
+    scroll-margin-block: 8px;
+  }
+  .engine label:has(+ .chk), .engine-tabs button, .engine summary { cursor: pointer; }
+  .tts-compact .engine label:has(+ .chk) { display: flex; align-items: center; min-height: 44px; min-width: 44px; }
+  .engine summary { line-height: 44px; font-weight: 600; }
+  .engine h4 { margin: 12px 0 4px; color: inherit; }
+  .engine-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    margin-block: 16px 12px;
+    border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  }
+  .engine-tabs button {
+    font: inherit;
+    padding: 6px 8px;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    border-bottom: 3px solid transparent;
+  }
+  .engine-tabs button[aria-selected=true] { font-weight: 700; border-color: currentColor; }
+  .engine-tabs span { margin-inline-start: 6px; font-size: 13px; }
+  .engine-tabs button:hover, .tts-mascot-check:hover { background: color-mix(in srgb,currentColor 8%,transparent); }
+  .tts-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .field-row.tts-setup { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .tts-backend-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .tts-setup select { width: 100%; text-overflow: ellipsis; }
+  .tts-setup .tts-probe-feedback { margin: 0; }
+  .tts-mascot-voices { margin: 0; }
+  [data-tts-character] {
+    display: grid;
+    grid-template-columns: 8em repeat(2, minmax(0, 1fr)) 5.75em 5em;
+    gap: 8px;
+    padding-block: 8px;
+    align-items: start;
+  }
+  [data-tts-character] + [data-tts-character] { border-top: 1px solid color-mix(in srgb,currentColor 22%,transparent); }
+  [data-tts-character] > * { min-width: 0; }
+  [data-tts-character] label { display: grid; gap: 4px; grid-template-columns: minmax(0,1fr); }
+  [data-tts-character] .hint { margin: 0; }
+  .character-name, [data-tts-character] .tts-mascot-check, .tts-mascot-probe-status, .row-probe {
+    margin-top: 25px;
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .character-name, .tts-mascot-check { font-weight: 600; }
+  .tts-mascot-check { cursor: pointer; }
+  .tts-mascot-check .chk { margin: 0; flex-shrink: 0; }
+  .tts-mascot-check:has(.chk:disabled) { cursor: not-allowed; }
+  .row-probe { justify-content: center; }
+  @media (min-width: 801px) {
+    [data-tts-character] + [data-tts-character] .column-name { display: none; }
+    [data-tts-character] + [data-tts-character] > * { margin-top: 0; }
+    .tts-mascot-voices:not(:has(.row-voice)) [data-tts-character] { grid-template-columns: 8em minmax(0, 1fr); }
+  }
+  @media (max-width: 800px) {
+    [data-tts-character] { grid-template-columns: auto minmax(0,1fr); }
+    [data-tts-character] label:not(.tts-mascot-check) { grid-column: 1 / -1; }
+    [data-tts-character] > * { margin-top: 0; }
+    [data-tts-character] .tts-mascot-check { grid-column: 1 / -1; margin-top: 0; }
+  }
+  @media (max-width: 460px) {
+    .tts-backend-controls, .engine .field-row {
+      display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+    }
+    .engine .field-row :is(input:not([type=checkbox]), select) { width: 100%; }
+  }
+
   .bouyomi-path-row {
     align-items: flex-start;
     flex-wrap: wrap;
@@ -4049,9 +4677,9 @@
     font-size: 11px;
     user-select: text;
   }
-  .tts-test-result { font-size: 12px; margin: 4px 0 0; }
-  .tts-test-result--ok { color: #81c784; }
-  .tts-test-result--error { color: #ef9a9a; }
+  .settings .tts-compact .tts-test-result--ok { color: #81c784; }
+  .settings .tts-compact .tts-test-result--error { color: var(--tts-error, #ef9a9a); }
+  .settings[data-theme='light'] .tts-compact .tts-test-result--ok { color: #17642b; }
 
   .save-row {
     display: flex;

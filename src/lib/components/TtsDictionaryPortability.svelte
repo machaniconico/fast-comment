@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { draft } from '../settingsDraft.svelte';
   import {
     exportTtsDictionary, importTtsDictionary, importTtsDictionaryUrl,
     type TtsDictionaryCommit, type TtsDictionaryImportMode,
@@ -24,7 +25,7 @@
   let exportTextarea = $state<HTMLTextAreaElement | null>(null);
 
   const importing = $derived(configSync.importing === 'ttsDictionary');
-  const importDisabled = $derived(disabled || !!configSync.importing);
+  const importDisabled = $derived(disabled || !!draft.busy || !!configSync.importing);
 
   function clearStatus() {
     message = '';
@@ -84,6 +85,7 @@
     try {
       const commit = await load(mode);
       if (commit === null) throw new Error('Tauri環境で開いてから再試行してください。');
+      if (commit.revision !== null) draft.dictionary(commit.dictionary, commit.revision);
       onImported(commit);
       result = commit;
     } catch (e) {

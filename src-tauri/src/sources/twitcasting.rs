@@ -968,6 +968,7 @@ impl TwitcastingSource {
         if super::send_live_event(
             tx,
             LiveEvent::Started(LiveStream {
+                orientation: Default::default(),
                 platform: Platform::Twitcasting,
                 channel_identifier: self.channel_name(),
                 stream_id: movie_id.to_string(),

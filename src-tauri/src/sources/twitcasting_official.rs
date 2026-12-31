@@ -714,6 +714,7 @@ impl<S: SecretStore> TwitcastingOfficialSource<S> {
             .pop_if_empty()
             .extend([screen_id, "movie", movie_id]);
         let event = LiveEvent::Started(LiveStream {
+            orientation: Default::default(),
             platform: Platform::Twitcasting,
             channel_identifier: self.channel.clone(),
             stream_id: movie_id.to_string(),

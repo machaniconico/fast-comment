@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { createServer as createHttpServer } from 'node:http';
-import { chromium } from 'playwright';
+import { chromium, devices } from 'playwright';
 import { createServer } from 'vite';
+import { SETTINGS_OPEN_KEY, SETTINGS_SECTION_IDS, serializeOpenIds } from '../../src/lib/settingsOpen.ts';
 
 const vite = await createServer({ server: { middlewareMode: true, hmr: false } });
 const server = createHttpServer(vite.middlewares);
@@ -15,12 +16,20 @@ const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL 
 after(() => browser.close());
 const fixture = new URL('/scripts/settings/fixture.html', 'http://127.0.0.1:' + server.address().port);
 
-async function withSettings(t, run, mode = 'settings') {
+async function withSettings(t, run, mode = 'settings', initialConfig) {
   const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
+  await page.route("http://127.0.0.1:11180/**", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
   t.after(() => page.close());
-  await page.goto(new URL('?' + mode, fixture).href, { waitUntil: 'commit' });
-  if (!mode.endsWith('app')) await page.locator('#settings-import-json').waitFor();
+  if (initialConfig) await page.addInitScript(config => { window.initialConfig = config; }, initialConfig);
+  // マスコット以外は、各設定欄を直接操作できるよう展開済みの状態で開始する。
+  if (mode !== 'mascot') {
+    await page.addInitScript(([key, value]) => localStorage.setItem(key, value),
+      [SETTINGS_OPEN_KEY, serializeOpenIds(SETTINGS_SECTION_IDS)]);
+  }
+  await page.goto(new URL('?' + mode, fixture).href, { waitUntil: mode === 'mascot' ? 'load' : 'commit' });
+  page.setDefaultTimeout(5000);
+  if (mode === 'mascot') await page.locator('#settings-mascot').waitFor();
+  else if (!mode.endsWith('app')) await page.locator('#settings-import-json').waitFor();
   if (mode === 'settings') {
     await page.locator('details').filter({ hasText: '自分の ClientID を使う' }).locator('summary').click();
   }
@@ -43,6 +52,765 @@ const saved = page => page.evaluate(() => window.mock.saved);
 const initial = page => page.evaluate(() => window.mock.initial);
 const reloadSettings = page => page.getByRole('button', { name: '設定を再読み込み', exact: true });
 const moderationImport = page => page.locator('.portability').filter({ has: page.locator('#moderation-import-json') });
+
+test('mascot setup checks VOICEVOX and preserves the global speaker with the config revision', async t => withSettings(t, async page => {
+  const section = page.locator('#settings-mascot');
+  await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+  // 設定画面の自動確認と、マスコットの初回確認・再確認を区別する。
+  const beforeSetup = await page.evaluate(() => window.mock.voicevoxRequests.length);
+  const row = section.getByRole('group', { name: 'ずんだもん' });
+  const show = row.getByRole('button', { name: '表示する' });
+  assert.equal(await show.isDisabled(), true);
+  await section.getByLabel('ずんだもんを有効にする').check();
+  assert.equal(await show.isEnabled(), true);
+  assert.equal((await saved(page)).mascot.characters.zundamon.enabled, true);
+  await show.click();
+  await row.getByRole('button', { name: '非表示にする' }).click();
+  await section.getByRole('button', { name: 'ずんだもん セットアップ' }).click();
+  await section.getByText('未起動・未導入', { exact: true }).waitFor();
+  const download = section.getByRole('link', { name: 'VOICEVOX 公式ダウンロード' });
+  assert.equal(await download.getAttribute('href'), 'https://voicevox.hiroshiba.jp/');
+  await download.click();
+  assert.equal(await page.evaluate(() => window.mock.openedUrl), 'https://voicevox.hiroshiba.jp/');
+
+  const retry = section.getByRole('button', { name: '再確認' });
+  await page.evaluate(() => {
+    window.mock.voicevoxProbe = { version: 'test', speakers: [{ id: 1, name: '四国めたん', style: 'ノーマル' }] };
+  });
+  await retry.click();
+  await section.getByText('接続OK（ずんだもん話者ID=3なし）', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.mock.voicevoxProbe.speakers.push({ id: 3, name: 'ずんだもん', style: 'ノーマル' });
+  });
+  await retry.click();
+  await section.getByText('接続OK（ずんだもん話者ID=3あり）', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(start => window.mock.voicevoxRequests.slice(start), beforeSetup), Array.from({ length: 3 }, () => ({
+    engine: 'voicevox', url: 'http://127.0.0.1:50021'
+  })));
+
+  await row.getByLabel('起動時に表示').check();
+  await section.getByLabel('読み上げ順').selectOption('avoidConsecutive');
+  const expressions = section.getByRole('checkbox', { name: '表情の変化を有効にする' });
+  assert.equal(await expressions.isChecked(), true);
+  await expressions.press('Space');
+  await page.waitForFunction(() => mock.patch.mascot?.expressionsEnabled === false);
+  assert.equal((await saved(page)).mascot.expressionsEnabled, true);
+  await section.getByLabel('リアクション対象').selectOption('speakerOnly');
+  await section.getByText(/マスコットが全員 OFF、または読み上げが OFF/).waitFor();
+  await section.getByRole('button', { name: 'VOICEVOX を使う' }).click();
+  assert.equal((await saved(page)).tts.backend, 'none');
+  const config = await saveSettings(page);
+  assert.equal(config.mascot.repeatMode, 'avoidConsecutive');
+  assert.equal(config.mascot.expressionsEnabled, false);
+  assert.equal(config.mascot.reactionMode, 'speakerOnly');
+  assert.deepEqual(config.mascot.characters.zundamon, { enabled: true, showOnStartup: true, alwaysOnTop: true, flipX: false });
+  assert.equal(config.tts.backend, 'voicevox');
+  assert.equal(config.tts.options.voicevoxEngine, 'voicevox');
+  assert.equal(config.tts.options.voicevoxSpeaker, 1);
+  assert.equal(config.tts.options.zundamonStyle, false);
+  await row.getByRole('button', { name: '表示する' }).click();
+  await row.getByRole('button', { name: '非表示にする' }).click();
+  await row.getByRole('button', { name: '表示する' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [1]);
+}, 'mascot'));
+
+for (const [character, name, id, label, url] of [
+  ['metan', '四国めたん', 2, '東北ずん子・ずんだもんプロジェクト公式サイト', 'https://zunko.jp/'],
+  ['tsumugi', '春日部つむぎ', 8, 'KASUKABEproject公式BOOTH', 'https://booth.pm/items/8818575'],
+]) {
+  test(`mascot switches setup and applies ${character} without converting endings`, async t => withSettings(t, async page => {
+    const section = page.locator('#settings-mascot');
+    await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+    await section.getByLabel(name + 'を有効にする').check();
+    await page.evaluate(id => {
+      window.mock.voicevoxProbe = { speakers: [{ id: 3, name: 'ずんだもん' }, { id, name: '別の話者' }] };
+    }, id);
+    await section.getByRole('button', { name: 'ずんだもん セットアップ' }).click();
+    await section.getByText('接続OK（ずんだもん話者ID=3あり）').waitFor();
+    await section.getByRole('button', { name: 'VOICEVOX を使う' }).click();
+    await section.getByRole('button', { name: name + ' セットアップ' }).click();
+    await section.getByText(`${name}のセットアップ`, { exact: true }).waitFor();
+    await section.getByText(`接続OK（${name}話者ID=${id}なし）`).waitFor();
+    assert.equal(await section.getByLabel('ずんだもん語尾に変換').count(), 0);
+    assert.equal(await section.getByRole('link', { name: label }).getAttribute('href'), url);
+    await page.evaluate(speaker => { window.mock.voicevoxProbe.speakers = [speaker]; }, { id, name });
+    await section.getByRole('button', { name: '再確認' }).click();
+    await section.getByText(`接続OK（${name}話者ID=${id}あり）`).waitFor();
+    await section.getByRole('button', { name: 'VOICEVOX を使う' }).click();
+    const config = await saveSettings(page);
+    assert.equal(config.mascot.characters[character].enabled, true);
+    assert.equal(config.tts.options.voicevoxSpeaker, 1);
+    assert.equal(config.tts.options.zundamonStyle, false);
+  }, 'mascot'));
+}
+
+test('mascot restores failed toggles and hides on OFF even without events', async t => withSettings(t, async page => {
+  const section = page.locator('#settings-mascot');
+  await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+  const row = section.getByRole('group', { name: '春日部つむぎ' });
+  const toggle = row.getByLabel('春日部つむぎを有効にする');
+  const show = row.getByRole('button', { name: '表示する' });
+  await page.evaluate(() => {
+    window.mock.mascotListener = null;
+    window.mock.mascotError = '保存エラー';
+  });
+  await toggle.click();
+  await section.getByRole('alert').filter({ hasText: '保存エラー' }).waitFor();
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await show.isDisabled(), true);
+  await page.evaluate(() => { window.mock.mascotError = null; });
+  await toggle.check();
+  await show.click();
+  await row.getByRole('button', { name: '非表示にする' }).waitFor();
+  await toggle.uncheck();
+  assert.equal(await show.isDisabled(), true);
+  assert.equal((await saved(page)).mascot.characters.tsumugi.enabled, false);
+  await saveSettings(page);
+  assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [2]);
+}, 'mascot'));
+
+test('mascot Live2D requires consent and keeps the immediate selection on save', async t => withSettings(t, async page => {
+  const section = page.locator('#settings-mascot');
+  await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+  await section.getByLabel('ずんだもんを有効にする').check();
+  await section.getByRole('button', { name: 'ずんだもん セットアップ' }).click();
+  await section.getByText('Cubism Core 5-r.5 · 未導入').waitFor();
+  const install = section.getByRole('button', { name: /Cubism Core/ });
+  assert.equal(await install.isDisabled(), true);
+  await section.getByLabel('利用条件に同意する').check();
+  await install.click();
+  await section.getByText('Cubism Core 5-r.5 · 導入済み').waitFor();
+  await section.getByRole('button', { name: 'このモデルを取り込む' }).click();
+  await section.locator('#model-zundamon option:checked[value="550e8400-e29b-41d4-a716-446655440000"]').waitFor({ state: 'attached' });
+  const id = await section.locator('#model-zundamon').inputValue();
+  assert.equal(id, '550e8400-e29b-41d4-a716-446655440000');
+  assert.equal((await saveSettings(page)).live2d.modelIds.zundamon, id);
+  assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [2]);
+  await section.locator('#model-metan').selectOption(id);
+  await page.waitForFunction(() => window.mock.saved.live2d.modelIds.metan !== null);
+  await page.evaluate(() => { window.confirm = text => { window.confirmText = text; return true; }; });
+  await section.getByRole('button', { name: '削除', exact: true }).click();
+  await page.waitForFunction(() => window.mock.models.length === 0);
+  assert.match(await page.evaluate(() => window.confirmText), /ずんだもん、四国めたん/);
+  assert.deepEqual((await saveSettings(page, 2)).live2d.modelIds, { zundamon: null, metan: null, tsumugi: null, yukari: null });
+  assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [2, 5]);
+}, 'mascot'));
+
+test('TTS のモデル取得とキャラクター別の確認・保存が 460px で使える', async t => withSettings(t, async page => {
+  await page.setViewportSize({ width: 460, height: 760 });
+  const section = page.locator('#settings-tts');
+  await section.getByRole('button', { name: 'TTS（読み上げ）' }).click();
+  const backend = section.getByLabel('バックエンド', { exact: true });
+  const models = backend.locator('optgroup[label="VOICEVOX モデル"] option');
+  const fetchModels = section.getByRole('button', { name: '接続・モデル取得' });
+  const zundamon = section.getByLabel('ずんだもんのVOICEVOX話者');
+  const metan = section.getByLabel('四国めたんのVOICEVOX話者');
+  const checkZundamon = section.getByRole('button', { name: 'ずんだもんの接続確認' });
+  const zundamonStatus = section.getByRole('status', { name: 'ずんだもんの接続結果' });
+  await fetchModels.click();
+  await section.getByText('エンジンに接続できません').waitFor();
+  assert.equal(await zundamon.locator('option:checked').textContent(), '既定 (ID: 3)');
+  assert.equal(await metan.locator('option:checked').textContent(), '既定 (ID: 2)');
+
+  await page.evaluate(() => {
+    window.mock.voicevoxProbe = { version: 'test', speakers: [
+      { id: 0, name: '四国めたん', style: 'あまあま' },
+      { id: 3, name: 'ずんだもん', style: 'ノーマル' },
+    ] };
+  });
+  await backend.focus();
+  await models.first().waitFor({ state: 'attached' });
+  assert.equal(await backend.inputValue(), 'none');
+  await fetchModels.click();
+  await section.getByText('接続OK · 話者 2 件').waitFor();
+  assert.equal(await models.count(), 2);
+
+  await page.evaluate(() => { window.mock.voicevoxProbe = null; });
+  await fetchModels.click();
+  await section.getByText('エンジンに接続できません').waitFor();
+  assert.equal(await models.count(), 0);
+  await checkZundamon.click();
+  await zundamonStatus.filter({ hasText: '未接続' }).waitFor();
+
+  await page.evaluate(() => {
+    window.mock.voicevoxProbe = { version: 'test', speakers: [{ id: 0, name: '四国めたん', style: 'あまあま' }] };
+  });
+  await checkZundamon.click();
+  await zundamonStatus.filter({ hasText: '話者なし' }).waitFor();
+  assert.equal(await models.count(), 1);
+  await zundamon.selectOption({ label: '四国めたん(あまあま) [0]' });
+  await page.waitForFunction(() => window.mock.runtime.mascot.characters.zundamon.voicevoxSpeakerId === 0);
+  assert.equal((await saved(page)).mascot.characters.zundamon.voicevoxSpeakerId, undefined);
+  await checkZundamon.click();
+  await zundamonStatus.filter({ hasText: '接続OK' }).waitFor();
+  assert.equal(await metan.locator('option:checked').textContent(), '既定 (ID: 2)');
+  assert.equal((await saveSettings(page)).mascot.characters.zundamon.voicevoxSpeakerId, 0);
+
+  for (const selector of ['.tts-backend-controls', '.tts-mascot-voices']) {
+    assert.ok(await section.locator(selector).evaluate(el => el.scrollWidth <= el.clientWidth));
+  }
+}, 'mascot'));
+
+test('AivisSpeech のモデル一覧を維持したままキャラの VOICEVOX 話者を確認する', async t => withSettings(t, async page => {
+  const section = page.locator('#settings-tts');
+  await section.getByRole('button', { name: 'TTS（読み上げ）' }).click();
+  const backend = section.getByLabel('バックエンド', { exact: true });
+  await backend.selectOption('voicevox');
+  await page.evaluate(() => {
+    window.mock.voicevoxProbe = { version: 'test', speakers: [{ id: 100, name: 'AivisSpeech', style: 'ノーマル' }] };
+  });
+  await section.getByLabel('エンジン種別').selectOption('aivisSpeech');
+  const models = backend.locator('optgroup[label="VOICEVOX モデル"] option');
+  await models.filter({ hasText: 'AivisSpeech' }).waitFor({ state: 'attached' });
+  await page.evaluate(() => {
+    window.mock.voicevoxProbe = { version: 'test', speakers: [{ id: 3, name: 'ずんだもん', style: 'ノーマル' }] };
+  });
+  await section.getByRole('button', { name: 'ずんだもんの接続確認' }).click();
+  await section.getByRole('status', { name: 'ずんだもんの接続結果' }).filter({ hasText: '接続OK' }).waitFor();
+  assert.deepEqual(await models.allTextContents(), ['AivisSpeech(ノーマル) [100]']);
+  const zundamon = section.getByLabel('ずんだもんのVOICEVOX話者');
+  assert.deepEqual(await zundamon.locator('option').allTextContents(), ['既定 (ID: 3)', 'ずんだもん(ノーマル) [3]']);
+  assert.deepEqual(await page.evaluate(() => window.mock.voicevoxRequests.slice(-2)), [
+    { engine: 'aivisSpeech', url: 'http://127.0.0.1:10101' },
+    { engine: 'voicevox', url: 'http://127.0.0.1:50021' },
+  ]);
+}, 'mascot'));
+
+test('TTS でキャラを ON にすると VOICEVOX に切り替わりマスコット設定と同期する', async t => withSettings(t, async page => {
+  await page.locator('#settings-tts').getByRole('button', { name: 'TTS（読み上げ）' }).click();
+  await page.locator('#settings-mascot').getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+  const row = page.getByRole('group', { name: '読み上げキャラクター' });
+  await row.getByRole('checkbox', { name: 'ずんだもん', exact: true }).check();
+  await row.getByRole('checkbox', { name: '四国めたん', exact: true }).check();
+  assert.equal(await page.locator('#tts-backend').inputValue(), 'voicevox');
+  const immediate = await saved(page);
+  assert.equal(immediate.mascot.characters.zundamon.enabled, true);
+  assert.equal(immediate.mascot.characters.metan.enabled, true);
+  assert.equal(immediate.tts.backend, 'none');
+  const config = await saveSettings(page);
+  assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [2]);
+  assert.equal(config.tts.backend, 'voicevox');
+  assert.equal(config.mascot.characters.zundamon.enabled, true);
+  assert.equal(config.mascot.characters.metan.enabled, true);
+  assert.equal(config.mascot.characters.tsumugi.enabled, false);
+  const mascot = page.locator('#settings-mascot');
+  assert.equal(await mascot.getByLabel('ずんだもんを有効にする').isChecked(), true);
+  assert.equal(await mascot.getByLabel('四国めたんを有効にする').isChecked(), true);
+  assert.equal(await mascot.getByLabel('春日部つむぎを有効にする').isChecked(), false);
+}, 'mascot'));
+
+for (const character of ['zundamon', 'metan', 'tsumugi']) {
+test(`mascot keeps a newer visibility event and exposes window actions by pointer and keyboard (${character})`, async t => {
+  const page = await browser.newPage({ viewport: { width: 248, height: 240 } });
+  t.after(() => page.close());
+  await page.addInitScript(character => {
+    const label = `mascot-${character}`;
+    const callbacks = [];
+    window.actions = [];
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label }, currentWebview: { label } },
+      transformCallback: callback => callbacks.push(callback) - 1,
+      async invoke(command, args) {
+        const state = { enabled: true, visible: true, generation: 4, stateRevision: 5, character, modelId: null, alwaysOnTop: true, flipX: false, expressionEpoch: 0, expressionsEnabled: true };
+        if (command === 'plugin:event|listen') {
+          if (args.target.kind !== 'WebviewWindow' || args.target.label !== label) throw Error('Wrong event target');
+          window.deliverState = () => callbacks[args.handler]({ event: 'mascot-state', payload: state });
+          return 1;
+        }
+        if (command === 'mascot_snapshot') {
+          window.deliverState();
+          return { ...state, stateRevision: 4, alwaysOnTop: false };
+        }
+        if (command === 'mascot_window_action') window.actions.push(args);
+      },
+    };
+  }, character);
+  await page.goto(new URL('/mascot.html', fixture).href);
+  await page.getByRole('heading', { name: 'マスコットの設定が必要です' }).waitFor();
+  const pin = page.getByRole('button', { name: '最前面' });
+  await pin.and(page.locator('[aria-pressed=true]')).waitFor();
+  await page.mouse.move(0, 0);
+  await page.keyboard.press('Tab');
+  assert.equal(await pin.evaluate(el => document.activeElement === el && getComputedStyle(el.parentElement).opacity === '1'), true);
+  await page.keyboard.press('Enter');
+  await page.mouse.move(-10, -10);
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.equal(await pin.evaluate(el => document.activeElement === el), false);
+  assert.deepEqual(await page.locator('header, .resize').evaluateAll(
+    elements => elements.map(el => getComputedStyle(el).opacity)
+  ), ['0', '0']);
+  await page.mouse.move(10, 10);
+  await page.getByTitle('ドラッグして移動').click();
+  await page.getByTitle('ドラッグしてサイズ変更').click();
+  await page.getByRole('button', { name: '非表示' }).click();
+  assert.deepEqual(await page.evaluate(() => window.actions), [
+    { action: 'toggle_pin', edge: undefined }, { action: 'drag', edge: undefined },
+    { action: 'resize', edge: 'SouthEast' }, { action: 'hide', edge: undefined }
+  ]);
+});
+
+}
+
+test('mascot flip previews only one row, rejects stale events and survives a failed save', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
+  const flip = row.getByLabel('左右反転');
+  await row.getByLabel('四国めたんを有効にする').check();
+  await row.getByRole('button', { name: '表示する' }).click();
+  await row.getByText('表示中', { exact: true }).waitFor();
+  const before = await page.evaluate(() => mock.mascot.windows);
+  await flip.press('Space');
+  await row.getByText('表示中（反転）').waitFor();
+  const after = await page.evaluate(() => mock.mascot.windows);
+  assert.deepEqual(after, before.map(r => r.character === 'metan'
+    ? { ...r, flipX: true, stateRevision: r.stateRevision + 1 } : r));
+  assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+  await page.evaluate(() => {
+    const row = mock.mascot.windows[1];
+    for (const stateRevision of [row.stateRevision, row.stateRevision - 1]) {
+      mock.callbacks.get(mock.mascotListener)({ event: 'mascot-state', payload: { ...row, stateRevision, flipX: false } });
+    }
+  });
+  assert.equal(await row.getByRole('status').first().innerText(), '表示中（反転）');
+  await draftBar(page).getByText('元に戻す').click();
+  await row.getByText('表示中', { exact: true }).waitFor();
+  assert.equal(await flip.isChecked(), false);
+  await flip.check();
+  await row.getByText('表示中（反転）').waitFor();
+  await page.evaluate(() => { mock.updateError = 'io'; });
+  await save(page).click();
+  await draftBar(page).getByText(/設定を保存できませんでした/).waitFor();
+  assert.equal(await flip.isChecked(), true);
+  assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+  await page.evaluate(() => { mock.updateError = null; });
+  await save(page).click();
+  await page.waitForFunction(() => mock.saved.mascot.characters.metan.flipX);
+  assert.equal(await page.evaluate(() => mock.barriers.at(-1).seq > mock.previews.at(-1).seq), true);
+  assert.equal(await page.evaluate(async () => {
+    try { await window.__TAURI_INTERNALS__.invoke('preview_config', mock.previews.at(-1)); }
+    catch (error) { return error; }
+  }), 'staleConfig');
+  assert.equal(await page.evaluate(async () => {
+    const stale = { ...mock.previews.at(-1), baseRevision: mock.revision };
+    try { await window.__TAURI_INTERNALS__.invoke('preview_config', stale); }
+    catch (error) { return error; }
+  }), 'stalePreview');
+}, 'app'));
+
+for (const [field, label] of [['alwaysOnTop', '既定で最前面'], ['flipX', '左右反転']]) {
+  test(`rapid mascot ${field} ON then OFF previews both values and restores manual ON`, async t => withSettings(t, async page => {
+    await openSettingsTab(page);
+    const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
+    const toggle = row.getByLabel(label);
+    const windowValue = () => page.evaluate(field => mock.mascot.windows.find(row => row.character === 'metan')[field], field);
+    await row.getByLabel('四国めたんを有効にする').check();
+    await row.getByRole('button', { name: '表示する' }).click();
+    await row.getByText('表示中', { exact: true }).waitFor();
+    await page.evaluate(field => mock.toggleMascotHeader('metan', field), field);
+    assert.equal(await windowValue(), true);
+    assert.equal(await toggle.isChecked(), false);
+
+    await page.clock.install();
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    const previewStart = await page.evaluate(() => {
+      mock.holdPreviews = true;
+      return mock.previews.length;
+    });
+    await toggle.check();
+    await page.clock.runFor(50);
+    await toggle.uncheck();
+    await page.clock.runFor(120);
+
+    // OFF waits for the held ON reply, including when there is no saved diff.
+    assert.deepEqual(await page.evaluate(start => mock.previews.slice(start).map(({ patch }) => patch), previewStart),
+      [{ mascot: { characters: { metan: { [field]: true } } } }]);
+    const bar = draftBar(page);
+    const barSave = bar.getByRole('button', { name: '保存', exact: true });
+    assert.equal(await barSave.isDisabled(), true);
+    assert.equal(await save(page).isDisabled(), true);
+    await page.evaluate(() => {
+      mock.holdPreviews = false;
+      mock.heldPreviews.shift()();
+    });
+    await page.clock.resume();
+    await page.waitForFunction(field => mock.mascot.windows.find(row => row.character === 'metan')[field] === false, field);
+    assert.deepEqual(await page.evaluate(() => mock.patch), { mascot: { characters: { metan: { [field]: false } } } });
+    assert.equal(await barSave.isDisabled(), true);
+    assert.equal(await save(page).isDisabled(), true);
+    await bar.getByRole('button', { name: '元に戻す', exact: true }).click();
+    await bar.waitFor({ state: 'hidden' });
+    assert.equal(await windowValue(), true);
+    assert.equal(await toggle.isChecked(), false);
+    assert.equal((await saved(page)).mascot.characters.metan[field], false);
+    assert.equal(await page.evaluate(() => mock.writes.length), 0);
+  }, 'app', { mascot: { characters: { metan: { [field]: false } } } }));
+}
+
+test('mascot flip returning to saved OFF keeps its explicit preview behind a held sound preview', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
+  const flip = row.getByLabel('左右反転');
+  const notify = page.locator('#notify-sound');
+  const bar = draftBar(page);
+  const barSave = bar.getByRole('button', { name: '保存', exact: true });
+  const discard = bar.getByRole('button', { name: '元に戻す', exact: true });
+  await row.getByLabel('四国めたんを有効にする').check();
+  await row.getByRole('button', { name: '表示する' }).click();
+  await page.evaluate(() => mock.toggleMascotHeader('metan', 'flipX'));
+  await row.getByText('表示中（反転）', { exact: true }).waitFor();
+  assert.equal(await flip.isChecked(), false);
+
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const previewStart = await page.evaluate(() => {
+    mock.holdPreviews = true;
+    return mock.previews.length;
+  });
+  await notify.check();
+  await page.clock.runFor(120);
+  assert.equal(await page.evaluate(() => mock.heldPreviews.length), 1);
+  await notify.uncheck();
+  await flip.check();
+  await page.clock.runFor(50);
+  await flip.uncheck();
+  await page.clock.runFor(120);
+  assert.deepEqual(await page.evaluate(start => mock.previews.slice(start).map(({ patch }) => patch), previewStart),
+    [{ ui: { notifySound: true } }]);
+  await page.evaluate(() => {
+    mock.holdPreviews = false;
+    mock.heldPreviews.shift()();
+  });
+  await page.clock.resume();
+
+  await row.getByText('表示中', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => mock.patch), { mascot: { characters: { metan: { flipX: false } } } });
+  await discard.waitFor();
+  assert.equal(await barSave.isDisabled(), true);
+  assert.equal(await save(page).isDisabled(), true);
+  await discard.click();
+  await row.getByText('表示中（反転）', { exact: true }).waitFor();
+  await bar.waitFor({ state: 'hidden' });
+  assert.equal(await flip.isChecked(), false);
+  assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+  assert.equal(await page.evaluate(() => mock.writes.length), 0);
+}, 'app'));
+
+test('mascot flip applies ON then OFF across held replies after an applied OFF and manual ON', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
+  const flip = row.getByLabel('左右反転');
+  const notify = page.locator('#notify-sound');
+  const bar = draftBar(page);
+  const barSave = bar.getByRole('button', { name: '保存', exact: true });
+  const discard = bar.getByRole('button', { name: '元に戻す', exact: true });
+  const normal = row.getByText('表示中', { exact: true });
+  const mirrored = row.getByText('表示中（反転）', { exact: true });
+  const flipPreview = () => page.evaluate(() => {
+    const { preview, restore } = mock.mascotToggles.get('metan.flipX');
+    return { preview, restore };
+  });
+  await row.getByLabel('四国めたんを有効にする').check();
+  await row.getByRole('button', { name: '表示する' }).click();
+  assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+  await flip.check();
+  await mirrored.waitFor();
+  await flip.uncheck();
+  await normal.waitFor();
+  await page.evaluate(() => mock.flushPreview());
+  assert.deepEqual(await flipPreview(), { preview: false, restore: false });
+  await page.evaluate(() => mock.toggleMascotHeader('metan', 'flipX'));
+  await mirrored.waitFor();
+  assert.deepEqual(await flipPreview(), { preview: false, restore: true });
+
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const previewStart = await page.evaluate(() => {
+    mock.holdPreviews = true;
+    return mock.previews.length;
+  });
+  await notify.check();
+  await page.clock.runFor(120);
+  assert.equal(await page.evaluate(() => mock.heldPreviews.length), 1);
+  assert.equal(await page.evaluate(() => mock.runtime.ui.notifySound), true);
+  assert.deepEqual(await flipPreview(), { preview: false, restore: true });
+  await notify.uncheck();
+  await flip.check();
+  await page.clock.runFor(50);
+  assert.equal(await page.evaluate(start => mock.previews.length - start, previewStart), 1);
+
+  await page.evaluate(() => mock.heldPreviews.shift()());
+  await page.clock.resume();
+  await page.waitForFunction(start => mock.previews.length > start + 1 && mock.heldPreviews.length === 1, previewStart);
+  assert.deepEqual(await flipPreview(), { preview: true, restore: true });
+  await mirrored.waitFor();
+  await flip.uncheck();
+  assert.equal(await barSave.isDisabled(), true);
+  assert.equal(await save(page).isDisabled(), true);
+  await page.evaluate(() => {
+    mock.holdPreviews = false;
+    mock.heldPreviews.shift()();
+  });
+  await normal.waitFor();
+  await page.evaluate(() => mock.flushPreview());
+  const previews = await page.evaluate(start => mock.previews.slice(start), previewStart);
+  assert.deepEqual(previews.map(({ patch }) => patch.mascot?.characters.metan.flipX), [false, true, false]);
+  assert.ok(previews[0].seq < previews[1].seq && previews[1].seq < previews[2].seq);
+  assert.deepEqual(await page.evaluate(() => mock.stalePreviews), []);
+  assert.deepEqual(await flipPreview(), { preview: false, restore: true });
+  assert.equal(await page.evaluate(() => mock.runtime.ui.notifySound), false);
+  assert.equal(await barSave.isDisabled(), true);
+  assert.equal(await save(page).isDisabled(), true);
+
+  await discard.click();
+  await mirrored.waitFor();
+  await bar.waitFor({ state: 'hidden' });
+  assert.equal(await flip.isChecked(), false);
+  assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+  assert.equal(await page.evaluate(() => mock.writes.length), 0);
+}, 'app'));
+
+for (const interruption of ['volume autosave', 'invalid NG regex']) {
+  test(`mascot flip reapplies OFF after coalescing ON and OFF during ${interruption}`, async t => withSettings(t, async page => {
+    await openSettingsTab(page);
+    const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
+    const flip = row.getByLabel('左右反転');
+    const notify = page.locator('#notify-sound');
+    const bar = draftBar(page);
+    const normal = row.getByText('表示中', { exact: true });
+    const mirrored = row.getByText('表示中（反転）', { exact: true });
+    await row.getByLabel('四国めたんを有効にする').check();
+    await row.getByRole('button', { name: '表示する' }).click();
+    assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+    await flip.check();
+    await mirrored.waitFor();
+    await flip.uncheck();
+    await normal.waitFor();
+    await page.evaluate(() => mock.flushPreview());
+    await page.evaluate(() => mock.toggleMascotHeader('metan', 'flipX'));
+    await mirrored.waitFor();
+
+    if (interruption === 'invalid NG regex') {
+      await page.locator('.mod-bulk-editor summary').click();
+    }
+    await page.clock.install();
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    const previewStart = await page.evaluate(() => {
+      mock.holdPreviews = true;
+      return mock.previews.length;
+    });
+    await notify.check();
+    await page.clock.runFor(120);
+    assert.equal(await page.evaluate(() => mock.heldPreviews.length), 1);
+    assert.equal(await page.evaluate(() => mock.runtime.ui.notifySound), true);
+    await notify.uncheck();
+
+    if (interruption === 'volume autosave') {
+      await settingsVolume(page).press('ArrowLeft');
+      await page.clock.runFor(250);
+      await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0.99 &&
+        !document.querySelector('#tts-master-volume').matches(':disabled'));
+      assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.99]);
+    } else {
+      await page.evaluate(() => {
+        mock.previewError = { code: 'invalidModeration', paths: ['moderation.ngWords'] };
+      });
+      await page.getByLabel('NGワードを一括編集').fill('(private');
+    }
+
+    await flip.check();
+    await page.clock.runFor(50);
+    await flip.uncheck();
+    assert.equal(await page.evaluate(start => mock.previews.length - start, previewStart), 1);
+    await mirrored.waitFor();
+    await page.evaluate(() => {
+      mock.holdPreviews = false;
+      mock.heldPreviews.shift()();
+    });
+    await page.clock.resume();
+
+    await normal.waitFor();
+    assert.deepEqual(await page.evaluate(() => mock.patch),
+      { mascot: { characters: { metan: { flipX: false } } } });
+    const previews = await page.evaluate(start => mock.previews.slice(start), previewStart);
+    assert.deepEqual(previews.map(({ patch }) => patch.mascot.characters.metan.flipX), [false, false]);
+    const path = 'mascot.characters.metan.flipX';
+    assert.ok(previews[1].mascotToggleVersions[path] > previews[0].mascotToggleVersions[path]);
+    if (interruption === 'volume autosave') {
+      assert.equal(await bar.getByRole('button', { name: '保存', exact: true }).isDisabled(), true);
+      assert.equal(await save(page).isDisabled(), true);
+    } else {
+      assert.equal(await page.getByLabel('NGワードを一括編集').getAttribute('aria-invalid'), 'true');
+      assert.deepEqual(await page.evaluate(() => mock.runtime.moderation), (await saved(page)).moderation);
+    }
+    await bar.getByRole('button', { name: '元に戻す', exact: true }).click();
+    await mirrored.waitFor();
+    await bar.waitFor({ state: 'hidden' });
+    assert.equal(await flip.isChecked(), false);
+    assert.equal((await saved(page)).mascot.characters.metan.flipX, false);
+  }, 'app'));
+}
+
+for (const finish of ['discard', 'save']) {
+  test(`returning mascot toggles to saved OFF restores manual ON on ${finish}`, async t => withSettings(t, async page => {
+    await openSettingsTab(page);
+    const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
+    const flip = row.getByLabel('左右反転');
+    const pin = row.getByLabel('既定で最前面');
+    const notify = page.locator('#notify-sound');
+    const bar = draftBar(page);
+    const saveDraft = bar.getByRole('button', { name: '保存', exact: true });
+    const discard = bar.getByRole('button', { name: '元に戻す' });
+    await row.getByLabel('四国めたんを有効にする').check();
+    await row.getByRole('button', { name: '表示する' }).click();
+    await page.evaluate(() => {
+      mock.toggleMascotHeader('metan', 'flipX');
+      mock.toggleMascotHeader('metan', 'alwaysOnTop');
+    });
+    await row.getByText('表示中（反転）', { exact: true }).waitFor();
+    assert.equal(await flip.isChecked(), false);
+    assert.equal(await pin.isChecked(), false);
+
+    await flip.check();
+    await pin.check();
+    await page.evaluate(() => mock.flushPreview());
+    await flip.uncheck();
+    await pin.uncheck();
+    await page.evaluate(() => mock.flushPreview());
+    await row.getByText('表示中', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => mock.mascot.windows[1].alwaysOnTop), false);
+    assert.deepEqual(await page.evaluate(() => mock.patch), {
+      mascot: { characters: { metan: { flipX: false, alwaysOnTop: false } } },
+    });
+    await discard.waitFor();
+    assert.equal(await discard.isEnabled(), true);
+    assert.equal(await saveDraft.isDisabled(), true);
+    assert.equal(await save(page).isDisabled(), true);
+    assert.equal(await page.evaluate(() => mock.writes.length), 0);
+
+    if (finish === 'save') {
+      await notify.check();
+      await saveDraft.click();
+      await page.waitForFunction(() => mock.saved.ui.notifySound);
+    } else {
+      await discard.click();
+    }
+    await row.getByText('表示中（反転）', { exact: true }).waitFor();
+    await bar.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => mock.mascot.windows[1].alwaysOnTop), true);
+    const { flipX, alwaysOnTop } = (await saved(page)).mascot.characters.metan;
+    assert.deepEqual({ flipX, alwaysOnTop }, { flipX: false, alwaysOnTop: false });
+    assert.equal(await page.evaluate(() => mock.writes.length), finish === 'save' ? 1 : 0);
+
+    await page.evaluate(() => {
+      mock.toggleMascotHeader('metan', 'flipX');
+      mock.toggleMascotHeader('metan', 'alwaysOnTop');
+    });
+    await notify.press('Space');
+    await discard.click();
+    await bar.waitFor({ state: 'hidden' });
+    await row.getByText('表示中', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => mock.mascot.windows[1].alwaysOnTop), false);
+  }, 'app', { mascot: { characters: { metan: { alwaysOnTop: false } } } }));
+}
+
+test('mascot flip keeps the canvas and animation at minimum size across both renderers', async t => {
+  const page = await browser.newPage({ viewport: { width: 176, height: 220 }, hasTouch: true });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  // 素材と SDK の代わりにマウント回数とアニメーションへの参照を記録する。
+  for (const [kind, mount] of [['live2d', 'mountModel'], ['psd', 'mountPsdModel']]) {
+    await page.route('**/mascot/' + kind + '/runtime.ts*', route => route.fulfill({
+      contentType: 'application/javascript',
+      body: 'export function ' + mount + '(canvas, model, ...args) { window.mounts.push(model.kind); window.animation = args.find(arg => typeof arg === "function"); return () => {}; }',
+    }));
+  }
+  await page.addInitScript(() => {
+    const label = 'mascot-metan';
+    const callbacks = [], handlers = {};
+    const state = { character: 'metan', enabled: true, visible: true, modelId: 'live2d', alwaysOnTop: true,
+      flipX: false, expressionsEnabled: true, expressionEpoch: 2, generation: 1, stateRevision: 1 };
+    window.actions = [];
+    window.mounts = [];
+    window.loads = 0;
+    window.emitMascot = (event, payload) => callbacks[handlers[event]]({ event, payload: structuredClone(payload) });
+    window.changeModel = (modelId, visible) => {
+      Object.assign(state, { modelId, visible });
+      state.generation++;
+      state.stateRevision++;
+      window.emitMascot('mascot-state', state);
+    };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label }, currentWebview: { label } },
+      transformCallback: callback => callbacks.push(callback) - 1,
+      async invoke(command, args) {
+        if (command === 'plugin:event|listen') return handlers[args.event] = args.handler;
+        if (command === 'mascot_snapshot') return structuredClone(state);
+        if (command === 'live2d_active_model') {
+          window.loads++;
+          return { ...state, sdkInstalled: true, model: { kind: state.modelId, id: state.modelId, name: state.modelId } };
+        }
+        if (command === 'mascot_window_action') {
+          window.actions.push(args.action);
+          if (args.action !== 'toggle_flip') return;
+          state.flipX = !state.flipX;
+          state.stateRevision++;
+          window.emitMascot('mascot-state', state);
+          for (const stateRevision of [state.stateRevision, state.stateRevision - 1])
+            window.emitMascot('mascot-state', { ...state, stateRevision, flipX: !state.flipX });
+        }
+      },
+    };
+  });
+  await page.goto(new URL('/mascot.html', fixture).href);
+  const flip = page.getByRole('button', { name: '反転' });
+  const canvas = page.locator('canvas');
+  await canvas.tap();
+  assert.equal(await page.locator('header').evaluate(header => {
+    const rect = header.getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= innerWidth && [...header.children].every(el => {
+      const box = el.getBoundingClientRect();
+      return box.left >= rect.left && box.right <= rect.right && box.top === header.firstElementChild.getBoundingClientRect().top
+        && el.scrollWidth <= el.clientWidth && box.width >= 24;
+    });
+  }), true);
+  const resize = await page.locator('.resize').boundingBox();
+  assert.ok(resize.x > 140 && resize.y > 180);
+  await page.getByTitle('ドラッグして移動').tap();
+  await page.getByTitle('ドラッグしてサイズ変更').tap();
+  await page.getByRole('button', { name: '最前面' }).tap();
+  for (const kind of ['live2d', 'psd']) {
+    if (kind === 'psd') await page.evaluate(() => changeModel('psd', true));
+    await page.locator('canvas[aria-label="' + kind + '"]').waitFor();
+    const frame = await page.evaluate(generation => {
+      window.original = document.querySelector('canvas');
+      emitMascot('mascot-frame', { generation, sequence: 1, reactions: ['happy'],
+        lipSync: { utteranceId: 'speech', amplitudes: [30, 120], positionMs: 10 }, expressionEpoch: 2 });
+      return animation();
+    }, kind === 'psd' ? 2 : 1);
+    assert.equal(frame.reaction.value, 'happy');
+    assert.deepEqual(frame.lip.value, { utteranceId: 'speech', amplitudes: [30, 120], positionMs: 10 });
+    if (kind === 'live2d') await flip.tap();
+    else {
+      assert.equal(await flip.getAttribute('aria-pressed'), 'true');
+      await flip.press('Space');
+      assert.equal(await flip.evaluate(el => el.matches(':focus-visible') && getComputedStyle(el).outlineStyle === 'solid'), true);
+      assert.equal(await canvas.evaluate(el => getComputedStyle(el).transform), 'none');
+      await flip.click();
+    }
+    assert.equal(await flip.getAttribute('aria-pressed'), 'true');
+    assert.equal(await canvas.evaluate(el => el === window.original && getComputedStyle(el).transform), 'matrix(-1, 0, 0, 1, 0, 0)');
+    assert.deepEqual(await page.evaluate(() => animation()), frame);
+  }
+  assert.deepEqual(await page.evaluate(() => [loads, mounts]), [2, ['live2d', 'psd']]);
+  await page.evaluate(() => changeModel('psd', false));
+  await canvas.waitFor({ state: 'detached' });
+  await page.evaluate(() => changeModel('psd', true));
+  assert.equal(await canvas.evaluate(el => getComputedStyle(el).transform), 'matrix(-1, 0, 0, 1, 0, 0)');
+  const hide = page.getByRole('button', { name: '非表示' });
+  await hide.tap();
+  await hide.press('Enter');
+  assert.deepEqual(await page.evaluate(() => actions), ['drag', 'resize', 'toggle_pin', 'toggle_flip', 'toggle_flip', 'toggle_flip', 'hide', 'hide']);
+});
 
 for (const revisionGap of [false, true]) {
   test('replacing the TTS dictionary clears unsaved edits' + (revisionGap ? ' across a revision gap' : ''), async t => withSettings(t, async page => {
@@ -428,6 +1196,19 @@ test('closing untouched settings before its initial config reply leaves the goal
   assert.equal(await page.evaluate(() => window.mock.configSync.reloadRequired), false);
   assert.equal(await toggle.isEnabled(), true);
 }, 'app'));
+
+test('youtube_orientation_select_saves_through_full_save', async t => withSettings(t, async page => {
+  const orientation = page.locator('#xpost-youtube-orientation');
+  assert.equal(await orientation.inputValue(), 'horizontal');
+  assert.deepEqual(await orientation.locator('option').allTextContents(), [
+    '横長配信のみ（既定）', '縦型配信のみ（Shorts）', '横長・縦型の両方',
+  ]);
+  await orientation.selectOption('both');
+  assert.equal((await saved(page)).xPost.youtubeOrientation, undefined);
+  assert.equal((await saveSettings(page)).xPost.youtubeOrientation, 'both');
+  await orientation.selectOption('vertical');
+  assert.equal((await saveSettings(page, 2)).xPost.youtubeOrientation, 'vertical');
+}));
 
 test('twitcasting_mode_select_saves_through_full_save', async t => withSettings(t, async page => {
   const mode = page.locator('#twitcasting-mode');
@@ -1153,4 +1934,1006 @@ test('startup launch confirmation shows the pasted path and arguments that will 
   assert.equal(confirmed, true);
   assert.equal(item.target, target);
   assert.deepEqual(item.args, ['--first', '', ' --last ']);
+}, 'app'));
+
+const openSettingsTab = (page) => page.getByRole('tab', { name: '設定', exact: true }).click();
+const openCommentsTab = (page) =>
+  page
+    .getByRole('tab', { name: /コメント/ })
+    .first()
+    .click();
+const draftBar = (page) => page.locator('.draft-bar.shown');
+
+test('A08 ライブ表示と保存専用ポートをタブ間で維持し、バーで一度だけ保存する', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await openSettingsTab(page);
+      const green = page.locator('#appearance-youtube-member-name-green');
+      await green.uncheck();
+      await page.locator('#notify-sound').check();
+      await page.locator('.tools-trigger').click();
+      await page.getByRole('menuitem', { name: '目標設定' }).click();
+      await page.locator('#goals-comments').fill('123');
+      await openSettingsTab(page);
+      await page.locator('#obs-port').fill('11222');
+      await openCommentsTab(page);
+      await draftBar(page).waitFor();
+      assert.equal(await page.locator('.app').getAttribute('data-youtube-member-name-green'), 'false');
+      await page.waitForFunction(() => mock.runtime.goals.comments === 123 && mock.runtime.ui.notifySound);
+      assert.equal((await saved(page)).ui.notifySound, false);
+      assert.equal(await page.evaluate(() => mock.runtime.obs.port), 11180);
+      await openSettingsTab(page);
+      await page.locator('#obs-port').waitFor();
+      assert.equal(await page.locator('#obs-port').inputValue(), '11222');
+      await draftBar(page).getByText('保存', { exact: true }).click();
+      await draftBar(page).waitFor({ state: 'hidden' });
+      assert.equal((await saved(page)).obs.port, 11222);
+      assert.equal(await page.evaluate(() => mock.writes.length), 1);
+    },
+    'app',
+  ));
+
+test('A09 遅延中のプレビューを破棄し、保存失敗後の再試行で最終値を保存', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await openSettingsTab(page);
+      await page.evaluate(() => {
+        mock.holdPreviews = true;
+      });
+      await page.locator('#notify-sound').check();
+      await page.waitForFunction(() => mock.heldPreviews.length === 1);
+      await draftBar(page).getByText('元に戻す').click();
+      await page.waitForFunction(() => mock.sync.kind === 'clear');
+      await page.evaluate(() => {
+        mock.heldPreviews.shift()();
+        mock.holdPreviews = false;
+        mock.updateError = 'io';
+      });
+      assert.equal(await page.evaluate(() => mock.runtime.ui.notifySound), false);
+      await page.locator('#notify-sound').check();
+      await save(page).click();
+      await draftBar(page)
+        .getByText(/設定を保存できませんでした/)
+        .waitFor();
+      await page.evaluate(() => {
+        mock.updateError = null;
+      });
+      await save(page).click();
+      await page.waitForFunction(() => mock.writes.length === 1);
+      assert.equal((await saved(page)).ui.notifySound, true);
+    },
+    'app',
+  ));
+
+test('A10 独立弾幕は保存時だけ永続化し、失敗した場合は弾幕だけ再試行', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await openSettingsTab(page);
+      await page.locator('#notify-sound').check();
+      await page.locator('.tools-trigger').click();
+      await page.getByRole('menuitem', { name: '弾幕・OBS設定' }).click();
+      await page.locator('#danmaku-show-name').check();
+      await page.waitForFunction(() => mock.patch.danmaku?.showName);
+      assert.equal(await page.evaluate(() => localStorage.getItem('fc.danmaku')), null);
+      await page.evaluate(() => {
+        mock.write = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (k, v) {
+          if (k === 'fc.danmaku') throw Error();
+          mock.write.call(this, k, v);
+        };
+      });
+      const button = draftBar(page).getByText('保存', { exact: true });
+      await button.click();
+      await draftBar(page)
+        .getByText(/弾幕設定を保存できませんでした/)
+        .waitFor();
+      await page.evaluate(() => {
+        Storage.prototype.setItem = mock.write;
+      });
+      await button.click();
+      await page.waitForFunction(() => mock.sync.kind === 'clear');
+      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('fc.danmaku')).showName), true);
+      assert.equal(await page.evaluate(() => mock.writes.length), 1);
+    },
+    'app',
+  ));
+
+test('A08 初期表示ではプレビューや保存が発生しない', async (t) =>
+  withSettings(t, async (page) => {
+    await page.clock.install();
+    await page.clock.fastForward(500);
+    assert.deepEqual(await page.evaluate(() => mock.previews), []);
+    assert.equal(await writes(page), 0);
+  }));
+
+async function racePreviewWithGoalsCommit(page) {
+  await page.waitForFunction(() => mock.configSync.reloading === 0);
+  await page.evaluate(async () => {
+    const volume = document.getElementById('notify-volume');
+    volume.value = '0.8';
+    volume.dispatchEvent(new Event('input', { bubbles: true }));
+    // Deliver the commit to Rust before the debounced preview or the UI's revision notice.
+    await window.__TAURI_INTERNALS__.invoke('set_goals_show_in_app', { showInApp: true });
+  });
+}
+
+test('B1 stale preview rebases on the latest config before flush and save', async t => withSettings(t, async page => {
+  await racePreviewWithGoalsCommit(page);
+  await page.evaluate(() => mock.flushPreview());
+  assert.deepEqual(await page.evaluate(() => mock.stalePreviews), [{ reason: 'staleConfig', baseRevision: 0 }]);
+  assert.equal(await page.evaluate(() => mock.configSync.reloadRequired), false);
+  assert.equal(await page.evaluate(() => mock.previews.at(-1).baseRevision), 1);
+  assert.equal(await page.evaluate(() => mock.runtime.ui.notifyVolume), 0.8);
+  const config = await saveSettings(page);
+  assert.equal(config.ui.notifyVolume, 0.8);
+  assert.equal(config.goals.showInApp, true);
+  assert.deepEqual(await page.evaluate(() => mock.baseRevisions), [1]);
+}));
+
+test('B1 a failed preview resync blocks save until a newer full snapshot arrives', async t => withSettings(t, async page => {
+  await page.waitForFunction(() => mock.configSync.reloading === 0);
+  await page.evaluate(() => { mock.readsToFail = 1; });
+  await racePreviewWithGoalsCommit(page);
+  await assert.rejects(page.evaluate(() => mock.flushPreview()), /設定を確認してください/);
+  assert.deepEqual(await page.evaluate(() => mock.stalePreviews), [{ reason: 'staleConfig', baseRevision: 0 }]);
+  assert.equal(await page.evaluate(() => mock.readsToFail), 0);
+  assert.equal(await page.evaluate(() => mock.configSync.reloadRequired), true);
+  assert.equal(await save(page).isDisabled(), true);
+  assert.equal(await writes(page), 0);
+
+  await page.evaluate(async () => {
+    const { config, revision } = await window.__TAURI_INTERNALS__.invoke('get_config');
+    mock.receiveSnapshot({ config, revision });
+    await mock.flushPreview();
+  });
+  assert.equal(await page.evaluate(() => mock.configSync.reloadRequired), false);
+  assert.equal(await page.evaluate(() => mock.previews.at(-1).baseRevision), 1);
+  const config = await saveSettings(page);
+  assert.equal(config.ui.notifyVolume, 0.8);
+  assert.equal(config.goals.showInApp, true);
+}));
+
+test('B1 a stale preview sequence is retried at the same config revision', async t => withSettings(t, async page => {
+  await page.waitForFunction(() => mock.configSync.reloading === 0);
+  await page.evaluate(() => { mock.sync.lastSeq = 20; });
+  await page.locator('#notify-sound').check();
+  await page.evaluate(() => mock.flushPreview());
+  assert.deepEqual(await page.evaluate(() => mock.stalePreviews), [{ reason: 'stalePreview', baseRevision: 0 }]);
+  const preview = await page.evaluate(() => mock.previews.at(-1));
+  assert.equal(preview.baseRevision, 0);
+  assert.ok(preview.seq > 20);
+  assert.equal(await page.evaluate(() => mock.configSync.reloadRequired), false);
+  assert.equal((await saveSettings(page)).ui.notifySound, true);
+}));
+
+test('B1 a second stale rejection stops automatic retries and preserves a manual reload failure', async t => withSettings(t, async page => {
+  await page.waitForFunction(() => mock.configSync.reloading === 0);
+  const reads = await page.evaluate(() => {
+    mock.holdReads = true;
+    return mock.reads;
+  });
+  await racePreviewWithGoalsCommit(page);
+  await page.waitForFunction(() => mock.heldReads.length === 1);
+  await page.evaluate(async () => {
+    await window.__TAURI_INTERNALS__.invoke('set_goals_show_in_app', { showInApp: false });
+    mock.holdReads = false;
+    mock.heldReads.shift()();
+  });
+  await assert.rejects(page.evaluate(() => mock.flushPreview()), /設定を確認してください/);
+  assert.deepEqual(await page.evaluate(() => mock.stalePreviews), [
+    { reason: 'staleConfig', baseRevision: 0 },
+    { reason: 'staleConfig', baseRevision: 1 },
+  ]);
+  assert.equal(await page.evaluate(() => mock.reads), reads + 1);
+  assert.equal(await page.evaluate(() => mock.configSync.reloadRequired), true);
+
+  await page.evaluate(() => { mock.readsToFail = 1; });
+  await reloadSettings(page).click();
+  await page.waitForFunction(() => mock.readsToFail === 0 && mock.configSync.reloading === 0);
+  await page.evaluate(async () => {
+    mock.receiveSnapshot(await window.__TAURI_INTERNALS__.invoke('get_config'));
+  });
+  assert.equal(await page.evaluate(() => mock.configSync.reloadRequired), true);
+  assert.equal(await save(page).isDisabled(), true);
+  assert.equal(await writes(page), 0);
+}));
+
+test('A09 保存応答の消失は同じトークンの receipt で解決する', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await openSettingsTab(page);
+      await page.locator('#notify-sound').check();
+      await page.clock.install();
+      await page.evaluate(() => {
+        mock.holdUpdates = true;
+      });
+      await draftBar(page).getByText('保存', { exact: true }).click();
+      await page.waitForFunction(() => mock.heldUpdates.length === 1);
+      await page.clock.fastForward(10500);
+      await draftBar(page).waitFor({ state: 'hidden' });
+      await page.evaluate(() => mock.heldUpdates.shift()());
+      assert.equal(await writes(page), 1);
+      assert.equal((await saved(page)).ui.notifySound, true);
+    },
+    'app',
+  ));
+
+test('A09 OBS の不正ポートと bind 競合は別の欄を巻き戻さない', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await openSettingsTab(page);
+      const port = page.locator('#obs-port');
+      await port.fill('1023');
+      assert.equal(await save(page).isDisabled(), true);
+      assert.equal(await port.getAttribute('aria-invalid'), 'true');
+      await openCommentsTab(page);
+      await openSettingsTab(page);
+      assert.equal(await port.inputValue(), '1023');
+      await port.fill('12000');
+      await page.locator('#notify-sound').check();
+      await page.evaluate(() => {
+        mock.bindConflict = true;
+      });
+      await save(page).click();
+      await draftBar(page)
+        .getByText(/現在のポートを維持/)
+        .waitFor();
+      assert.equal(await port.inputValue(), '11180');
+      assert.equal((await saved(page)).ui.notifySound, true);
+      assert.equal(await writes(page), 1);
+    },
+    'app',
+  ));
+
+test('A10 弾幕では購読後の遅いスナップショットを無視し、破棄後に確定値を読む', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await page.waitForFunction(() => !!window.mock?.overlayReply);
+      const opacity = () =>
+        page.locator('.danmaku-root').evaluate((el) => el.style.getPropertyValue('--opacity').trim());
+      await page.evaluate(() => {
+        localStorage.setItem('fc.danmaku', JSON.stringify({ opacity: 0.65 }));
+        mock.fire('danmaku:settings', { epoch: 4, seq: 3, settings: { opacity: 0.35 } });
+        mock.overlayReply({ epoch: 4, seq: 2, settings: { opacity: 0.2 } });
+      });
+      assert.equal(await opacity(), '0.35');
+      await page.evaluate(() => mock.fire('danmaku:settings', { epoch: 5, seq: 0, settings: null }));
+      assert.equal(await opacity(), '0.65');
+      await page.reload();
+      await page.waitForFunction(() => !!window.mock?.overlayReply);
+      await page.evaluate(() => mock.overlayReply({ epoch: 5, seq: 2, settings: { opacity: 0.25 } }));
+      assert.equal(await opacity(), '0.25');
+    },
+    'overlay-app',
+  ));
+
+test('A11 連続入力の未送信枠は最新一つ、狭幅でもキーボードで破棄できる', async (t) =>
+  withSettings(
+    t,
+    async (page) => {
+      await openSettingsTab(page);
+      await page.evaluate(() => {
+        mock.holdPreviews = true;
+      });
+      await page.locator('#notify-sound').check();
+      await page.waitForFunction(() => mock.heldPreviews.length === 1);
+      await page.locator('#notify-volume').evaluate((input) => {
+        for (let i = 1; i <= 9; i++) {
+          input.value = String(i / 10);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+      await page.setViewportSize({ width: 360, height: 720 });
+      for (const theme of ['light', 'dark']) {
+        await page.locator('#appearance-theme').selectOption(theme);
+        const fits = await draftBar(page).evaluate((el) =>
+          [...el.querySelectorAll('button')].every((b) => {
+            const r = b.getBoundingClientRect();
+            return r.height >= 44 && r.left >= 0 && r.right <= innerWidth;
+          }),
+        );
+        assert.equal(fits, true);
+        const contrasts = await draftBar(page).evaluate((bar) => {
+          function luminance(rgb) {
+            const channels = rgb
+              .match(/\d+/g)
+              .slice(0, 3)
+              .map((n) => Number(n) / 255)
+              .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+            return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+          }
+          return [bar, ...bar.querySelectorAll('button')].map((el) => {
+            let bg = el;
+            while (bg.parentElement && getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)')
+              bg = bg.parentElement;
+            const a = luminance(getComputedStyle(el).color);
+            const b = luminance(getComputedStyle(bg).backgroundColor);
+            return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          });
+        });
+        assert.ok(
+          contrasts.every((value) => value >= 4.5),
+          theme + ' ' + contrasts,
+        );
+      }
+      assert.equal(await page.evaluate(() => mock.previews.length), 1);
+      await page.evaluate(() => {
+        mock.holdPreviews = false;
+        mock.heldPreviews.shift()();
+      });
+      await page.waitForFunction(() => mock.runtime.ui.notifyVolume === 0.9);
+      assert.equal(await page.evaluate(() => mock.previews.length), 2);
+      const undo = draftBar(page).getByText('元に戻す');
+      await undo.focus();
+      await page.keyboard.press('Enter');
+      await draftBar(page).waitFor({ state: 'hidden' });
+      assert.equal(await page.evaluate(() => mock.runtime.ui.notifySound), false);
+      assert.equal(await writes(page), 0);
+    },
+    'app',
+  ));
+
+test('A09 NG の入力エラーは該当欄に表示し、通知音の変更は適用を続ける', async (t) =>
+  withSettings(t, async (page) => {
+    await page.evaluate(() => {
+      mock.previewError = { code: 'invalidModeration', paths: ['moderation.ngWords'] };
+    });
+    await page.locator('.mod-bulk-editor summary').click();
+    const words = page.getByLabel('NGワードを一括編集');
+    await words.fill('(private');
+    await page.locator('#notify-sound').check();
+    await page.waitForFunction(() => mock.runtime.ui.notifySound);
+    await page.locator('.mod-area[aria-invalid="true"]').waitFor();
+    assert.equal(await words.getAttribute('aria-describedby'), 'moderation-preview-error');
+    assert.equal(await save(page).isDisabled(), true);
+    assert.deepEqual(await page.evaluate(() => mock.runtime.moderation), (await saved(page)).moderation);
+    await page.evaluate(() => { mock.previewError = null; });
+    await words.fill('fixed');
+    await page.waitForFunction(() => mock.runtime.moderation.ngWords.includes('fixed'));
+    assert.equal(await words.getAttribute('aria-invalid'), 'false');
+    assert.equal(await save(page).isEnabled(), true);
+    assert.equal(await writes(page), 0);
+  }));
+
+test('PSD mascot renders and lip-syncs without Core, releases the canvas and respects the Live2D gate', async t => {
+  const { writePsd } = await import('ag-psd');
+  const layer = (name, color, hidden = false) => ({
+    name, hidden, imageData: { width: 1, height: 1, data: new Uint8ClampedArray([...color, 255]) },
+  });
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    layer('体', [50, 50, 50]),
+    { name: '!口', children: [layer('*閉じ', [255, 0, 0]), layer('*開き', [0, 255, 0], true)] },
+  ] });
+  // Exercise the Windows WebView HTTP asset route even on WSL. Chromium cannot fetch live2d://.
+  const page = await browser.newPage({
+    userAgent: devices['Desktop Chrome'].userAgent,
+    viewport: { width: 248, height: 240 },
+  });
+  t.after(() => page.close());
+  const psd = '春日部つむぎ立ち絵素材.psd';
+  await page.route('**/models/dummy/**', route => {
+    assert.ok(route.request().url().endsWith(encodeURIComponent(psd)));
+    return route.fulfill({ body: Buffer.from(bytes), contentType: 'application/octet-stream',
+      headers: { 'access-control-allow-origin': '*' } });
+  });
+  await page.addInitScript(psd => {
+    const label = 'mascot-tsumugi';
+    const callbacks = [], handlers = {};
+    let kind = 'psd';
+    const state = { character: 'tsumugi', generation: 1, stateRevision: 1, enabled: true, visible: true, modelId: 'dummy' };
+    window.changeKind = next => {
+      kind = next;
+      handlers['mascot-state']({ payload: { ...state, generation: ++state.generation, stateRevision: ++state.stateRevision } });
+    };
+    window.speak = () => handlers['mascot-frame']({ payload: {
+      sequence: 1, generation: state.generation, reactions: [],
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes: Array(100).fill(255) },
+    } });
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label }, currentWebview: { label } },
+      transformCallback: callback => callbacks.push(callback) - 1,
+      async invoke(command, args) {
+        if (command === 'plugin:event|listen') {
+          handlers[args.event] = callbacks[args.handler];
+          return args.handler;
+        }
+        if (command === 'mascot_snapshot') return { ...state };
+        if (command === 'live2d_active_model') return {
+          ...state, sdkInstalled: false, model: { id: 'dummy', name: 'test', kind, psd, files: { [psd]: 'dummy' } },
+        };
+      },
+    };
+  }, psd);
+  await page.goto(new URL('/mascot.html', fixture).href);
+  const waitColor = channel => page.waitForFunction(channel => {
+    const canvas = document.querySelector('canvas');
+    return canvas?.getContext('2d')?.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data[channel] === 255;
+  }, channel, { timeout: 8000 });
+  await waitColor(0);
+  const first = await page.locator('canvas').elementHandle();
+  await page.evaluate(() => window.speak());
+  await waitColor(1);
+  await page.evaluate(() => window.changeKind('live2d'));
+  await page.getByText('設定で Cubism Core を導入してください。').waitFor({ timeout: 3000 });
+  assert.ok(await first.evaluate(el => !el.isConnected && el.width === 0 && el.height === 0));
+  await page.evaluate(() => window.changeKind('psd'));
+  await waitColor(0);
+});
+
+const ttsMenuButton = page => page.locator('header').getByRole('button', { name: '読み上げ設定', exact: true });
+const ttsPanel = page => page.getByRole('dialog', { name: '読み上げ設定', exact: true });
+const headerVolume = page => page.locator('#header-tts-volume');
+const settingsVolume = page => page.locator('#tts-master-volume');
+
+async function watchDraftBar(page) {
+  await page.evaluate(() => {
+    const bar = document.querySelector('.draft-bar');
+    mock.draftBarShown = bar.classList.contains('shown');
+    new MutationObserver(records => {
+      mock.draftBarShown ||= bar.classList.contains('shown') ||
+        records.some(({ oldValue }) => oldValue?.split(/\s+/).includes('shown'));
+    }).observe(bar, { attributeFilter: ['class'], attributeOldValue: true });
+  });
+}
+
+test('One header speaker opens both the TTS toggle and volume slider', async t => withSettings(t, async page => {
+  const header = page.locator('header.app-header');
+  const button = ttsMenuButton(page);
+  const panel = ttsPanel(page);
+  const reading = panel.getByRole('button', { name: '読み上げ', exact: true });
+  const slider = panel.getByRole('slider', { name: '読み上げ音量', exact: true });
+  await button.waitFor();
+  assert.equal(await header.locator('.tts-toggle-btn').count(), 1);
+  assert.deepEqual((await header.getByRole('button').allTextContents()).map(text => text.trim()), ['', '📌', 'ツール ▾']);
+  assert.equal(await button.getAttribute('aria-expanded'), 'false');
+  await page.evaluate(() => {
+    const tauri = window.__TAURI_INTERNALS__;
+    const invoke = tauri.invoke.bind(tauri);
+    mock.ttsPausedCalls = [];
+    tauri.invoke = (command, args) => {
+      if (command === 'set_tts_paused') mock.ttsPausedCalls.push(args.paused);
+      return invoke(command, args);
+    };
+  });
+
+  await button.click();
+  assert.equal(await button.getAttribute('aria-expanded'), 'true');
+  assert.equal(await button.getAttribute('title'), '読み上げ ON（音量 100%）');
+  assert.equal(await button.locator('.speaker-waves').count(), 1);
+  assert.ok((await panel.boundingBox()).width >= 320);
+  assert.equal(await slider.evaluate(el => el === document.activeElement), true);
+  await slider.press('Shift+Tab');
+  assert.equal(await reading.evaluate(el => el === document.activeElement), true);
+  await reading.press('Space');
+  assert.equal(await reading.innerText(), 'OFF');
+  assert.equal(await reading.getAttribute('aria-pressed'), 'false');
+  assert.equal(await button.getAttribute('title'), '読み上げ OFF（音量 100%）');
+  assert.equal(await button.locator('.speaker-slash').count(), 1);
+  assert.equal(await button.getAttribute('aria-expanded'), 'true');
+  assert.equal(await slider.isEnabled(), true);
+
+  await reading.click();
+  assert.equal(await reading.innerText(), 'ON');
+  assert.equal(await reading.getAttribute('aria-pressed'), 'true');
+  await slider.press('Home');
+  assert.equal(await slider.getAttribute('aria-valuetext'), '0%');
+  assert.equal(await button.getAttribute('title'), '読み上げ ON（音量 0%）');
+  assert.equal(await button.locator('.speaker-slash').count(), 1);
+  assert.equal(await reading.getAttribute('aria-pressed'), 'true');
+  await button.click();
+  await panel.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0);
+  assert.deepEqual(await page.evaluate(() => mock.ttsPausedCalls), [true, false]);
+}, 'app', { tts: { backend: 'voicevox' } }));
+
+test('TTS volume before opening settings, keyboard debounce, focus and 320px themes', async t => withSettings(t, async page => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const button = ttsMenuButton(page);
+  const slider = headerVolume(page);
+  await button.click();
+  await watchDraftBar(page);
+  const reading = ttsPanel(page).getByRole('button', { name: '読み上げ', exact: true });
+  assert.equal(await reading.isDisabled(), true);
+  assert.equal(await reading.innerText(), '未設定');
+  assert.equal(await button.getAttribute('title'), '読み上げ 未設定（音量 100%）');
+  assert.equal(await button.locator('.speaker-slash').count(), 1);
+  assert.equal(await slider.getAttribute('aria-valuetext'), '100%');
+  assert.equal(await slider.evaluate(el => el === document.activeElement), true);
+  await slider.press('Home');
+  await slider.press('ArrowRight');
+  await slider.press('ArrowRight');
+  assert.equal(await slider.getAttribute('aria-valuetext'), '2%');
+  assert.equal(await page.evaluate(() => mock.volumeWrites.length), 0);
+  await page.evaluate(() => { mock.holdVolume = true; });
+  await page.waitForFunction(() => !!mock.releaseVolume);
+  assert.equal(await slider.isDisabled(), true);
+  assert.equal(await draftBar(page).count(), 0);
+  await page.evaluate(() => {
+    mock.holdVolume = false;
+    mock.releaseVolume();
+  });
+  await page.waitForFunction(() => document.querySelector('#header-tts-volume').getAttribute('aria-disabled') === 'false');
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.02);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.02]);
+  await slider.press('End');
+  await slider.press('Escape');
+  assert.equal(await button.evaluate(el => el === document.activeElement), true);
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 1 && mock.configSync.reloading === 0);
+  assert.equal(await page.evaluate(() => mock.draftBarShown), false);
+  await openSettingsTab(page);
+  for (const mode of ['light', 'dark']) {
+    await page.locator('#appearance-theme').selectOption(mode);
+    await page.locator(`.app[data-theme="${mode}"]`).waitFor();
+    await button.click();
+    const rect = await page.locator('#tts-volume-panel').boundingBox();
+    assert.ok(rect.x >= 0 && rect.x + rect.width <= 320);
+    assert.equal(await slider.inputValue(), '1');
+    await page.locator('.window-pin-btn').click();
+    assert.equal(await button.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('.window-pin-btn').evaluate(el => el === document.activeElement), true);
+  }
+  assert.equal((await saved(page)).tts.backend, 'none');
+}, 'app'));
+
+test('TTS settings volume previews during drag and autosaves without showing the draft bar', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  const slider = settingsVolume(page);
+  await slider.scrollIntoViewIfNeeded();
+  await watchDraftBar(page);
+  await page.clock.install();
+  const box = await slider.boundingBox();
+  await page.mouse.move(box.x + box.width - 10, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 6 });
+  assert.equal(await slider.getAttribute('aria-valuetext'), '50%');
+  await page.clock.runFor(500);
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), 0.5);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), []);
+  await page.evaluate(() => { mock.holdVolume = true; });
+  await page.mouse.up();
+  await page.waitForFunction(() => !!mock.releaseVolume);
+  assert.equal(await slider.isDisabled(), true);
+  assert.equal(await save(page).isDisabled(), true);
+  assert.equal(await draftBar(page).count(), 0);
+  await page.evaluate(() => {
+    mock.holdVolume = false;
+    mock.releaseVolume();
+  });
+  await page.waitForFunction(() => !document.querySelector('#tts-master-volume').matches(':disabled'));
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
+
+  await slider.press('ArrowRight');
+  await slider.press('ArrowRight');
+  assert.equal(await slider.getAttribute('aria-valuetext'), '52%');
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5]);
+  await page.clock.runFor(250);
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0.52 &&
+    !document.querySelector('#tts-master-volume').matches(':disabled'));
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5, 0.52]);
+
+  const nextBox = await slider.boundingBox();
+  await page.mouse.move(nextBox.x + nextBox.width - 10, nextBox.y + nextBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(nextBox.x + nextBox.width / 2, nextBox.y + nextBox.height / 2);
+  assert.equal(await slider.getAttribute('aria-valuetext'), '50%');
+  await slider.evaluate(el => el.blur());
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0.5 &&
+    !document.querySelector('#tts-master-volume').matches(':disabled'));
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5, 0.52, 0.5]);
+  assert.equal(await page.evaluate(() => mock.draftBarShown), false);
+}, 'app'));
+
+test('TTS volume settings preview, invalid sibling fallback, discard and full save', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const slider = settingsVolume(page);
+  assert.equal(await slider.inputValue(), '1');
+  await slider.fill('0.5');
+  await ttsMenuButton(page).click();
+  assert.equal(await headerVolume(page).getAttribute('aria-valuetext'), '50%');
+  await ttsMenuButton(page).click();
+  await page.evaluate(() => { mock.invalidTts = mock.failVolume = true; });
+  await page.locator('#read-name').uncheck();
+  await slider.fill('0');
+  await assert.rejects(page.evaluate(() => mock.flushPreview()), /設定を確認してください/);
+  await page.waitForFunction(() => mock.runtime.tts.options.masterVolume === 0);
+  await page.clock.runFor(250);
+  await draftBar(page).getByText('音量のみ再試行', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => mock.revision), 0);
+  assert.equal((await saved(page)).tts.options.masterVolume, undefined);
+  await draftBar(page).getByText('元に戻す').click();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  assert.equal(await slider.inputValue(), '1');
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), undefined);
+  await slider.fill('0.5');
+  await page.locator('#notify-sound').check();
+  await page.clock.runFor(250);
+  await draftBar(page).getByText('音量のみ再試行', { exact: true }).waitFor();
+  await draftBar(page).getByText('保存', { exact: true }).click();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0, 0.5]);
+}, 'app'));
+
+test('TTS volume drag commits once, merges newer commits and retries only volume', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.locator('#notify-sound').check();
+  await ttsMenuButton(page).click();
+  const slider = headerVolume(page);
+  const box = await slider.boundingBox();
+  await page.mouse.move(box.x + box.width - 10, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 6 });
+  await page.waitForFunction(() => mock.runtime.tts.options.masterVolume === 0.5);
+  assert.equal(await settingsVolume(page).inputValue(), '0.5');
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), []);
+  await page.evaluate(() => { mock.holdVolume = true; });
+  await page.mouse.up();
+  await page.waitForFunction(() => !!mock.releaseVolume);
+  assert.equal(await settingsVolume(page).isDisabled(), true);
+  await draftBar(page).getByText(/未保存の設定変更があります/).waitFor();
+  for (const name of ['保存', '元に戻す']) {
+    assert.equal(await draftBar(page).getByText(name, { exact: true }).isDisabled(), true);
+  }
+  await page.evaluate(async () => {
+    await window.__TAURI_INTERNALS__.invoke('set_goals_show_in_app', { showInApp: true });
+    mock.fire('config-revision-changed', { revision: mock.revision });
+    mock.holdVolume = false;
+    mock.releaseVolume();
+  });
+  await page.waitForFunction(() => !document.querySelector('#tts-master-volume').disabled);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5]);
+  assert.equal((await saved(page)).ui.notifySound, false);
+  assert.equal(await page.locator('#notify-sound').isChecked(), true);
+  await page.evaluate(() => { mock.failVolume = true; });
+  await slider.press('Home');
+  await slider.press('Escape');
+  const retry = page.getByText('音量のみ再試行', { exact: true });
+  await retry.waitFor();
+  assert.equal(await page.evaluate(() => mock.revision), 2);
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
+  await page.evaluate(() => { mock.failVolume = false; });
+  await retry.click();
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0);
+  assert.equal((await saved(page)).ui.notifySound, false);
+  await draftBar(page).getByText('保存', { exact: true }).click();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  const cfg = await saved(page);
+  assert.equal(cfg.goals.showInApp, true);
+  assert.equal(cfg.ui.notifySound, true);
+  assert.equal(cfg.tts.options.masterVolume, 0);
+}, 'app'));
+
+test('TTS volume discard clears the failure before reloading legacy settings at the same revision', async t => withSettings(t, async page => {
+  await ttsMenuButton(page).click({ timeout: 15_000 });
+  const slider = headerVolume(page);
+  assert.equal(await slider.inputValue(), '1');
+  await page.evaluate(() => { mock.failVolume = true; });
+  await slider.press('Home');
+  await slider.press('Escape');
+  const unsavedVolume = page.getByText('読み上げ音量は未保存です。', { exact: false });
+  await unsavedVolume.waitFor();
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0]);
+
+  await page.evaluate(() => { mock.readsToFail = 1; });
+  await draftBar(page).getByRole('button', { name: '元に戻す', exact: true }).click();
+  const reload = reloadSettings(page);
+  await reload.waitFor();
+  assert.equal(await page.evaluate(() => mock.readsToFail), 0);
+  assert.equal(await page.evaluate(() => mock.sync.kind), 'clear');
+  assert.equal(await unsavedVolume.count(), 0);
+  await reload.click();
+  await reload.waitFor({ state: 'hidden' });
+  await draftBar(page).waitFor({ state: 'hidden' });
+
+  await ttsMenuButton(page).click();
+  assert.equal(await slider.getAttribute('aria-valuetext'), '100%');
+  assert.equal(await page.evaluate(() => mock.revision), 0);
+  assert.deepEqual(await page.evaluate(() => mock.runtime.tts.options), { bouyomiVolume: -1 });
+  assert.deepEqual((await saved(page)).tts.options, { bouyomiVolume: -1 });
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0]);
+}, 'app', { tts: { backend: 'bouyomi', options: { bouyomiVolume: -1 } } }));
+
+test('TTS volume failure clears when saving only danmaku after returning to the saved volume', async t => withSettings(t, async page => {
+  await ttsMenuButton(page).click();
+  const slider = headerVolume(page);
+  assert.equal(await slider.inputValue(), '0.5');
+  await page.evaluate(() => { mock.failVolume = true; });
+  // 途中の 20% は確定せず、保存済みの 50% に戻してから確定する。
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await slider.fill('0.2');
+  assert.equal(await slider.getAttribute('aria-valuetext'), '20%');
+  await slider.fill('0.5');
+  await slider.press('Escape');
+  await page.clock.resume();
+  await page.getByText('読み上げ音量は未保存です。', { exact: false }).waitFor();
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5]);
+
+  await page.locator('.tools-trigger').click();
+  await page.getByRole('menuitem', { name: '弾幕・OBS設定' }).click();
+  await page.locator('#danmaku-show-name').check();
+  await page.evaluate(() => mock.flushPreview());
+  assert.equal(await page.evaluate(() => mock.patch.danmaku?.showName), true);
+  await draftBar(page).getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByText('設定を保存しました', { exact: true }).waitFor();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('fc.danmaku')).showName), true);
+  assert.equal(await page.evaluate(() => mock.sync.kind), 'clear');
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), 0.5);
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
+  assert.equal(await page.evaluate(() => mock.revision), 0);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5]);
+}, 'app', {
+  tts: { options: { masterVolume: 0.5 } },
+  // 設定画面を開く際に補われる既定値も保存済みにしておく。
+  ui: { showDonationPanel: false, showFirstCommentPanel: false },
+}));
+
+test('TTS volume updates current Audio, restores on discard and cancels old epoch keyboard saves', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.waitForFunction(() => mock.events['tts-audio'] != null);
+  await page.evaluate(() => {
+    window.Audio = class {
+      play() { mock.currentAudio = this; }
+      pause() {}
+    };
+    mock.fire('tts-audio', 'first');
+  });
+  const slider = settingsVolume(page);
+  await page.evaluate(() => { mock.failVolume = true; });
+  await slider.fill('0.5');
+  assert.equal(await page.evaluate(() => mock.currentAudio.volume), 0.5);
+  await draftBar(page).getByText('音量のみ再試行', { exact: true }).waitFor();
+  await draftBar(page).getByText('元に戻す').click();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => mock.currentAudio.volume), 1);
+  await ttsMenuButton(page).click();
+  await headerVolume(page).press('Home');
+  await page.evaluate(() => {
+    mock.sync.epoch++;
+    mock.sync.lastSeq = 0;
+    mock.saved.tts.options.masterVolume = 0.75;
+    mock.receiveSnapshot({ config: mock.saved, revision: ++mock.revision, previewSync: mock.sync });
+  });
+  await page.waitForTimeout(320);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5]);
+  assert.equal(await slider.inputValue(), '0.75');
+  assert.equal(await headerVolume(page).getAttribute('aria-valuetext'), '75%');
+  assert.equal(await page.evaluate(() => mock.currentAudio.volume), 0.75);
+}, 'app'));
+
+test('TTS volume resolves a missing reply from the receipt and rejects a delayed preview', async t => withSettings(t, async page => {
+  await ttsMenuButton(page).click();
+  await page.evaluate(() => { mock.holdPreviews = mock.loseVolumeReply = true; });
+  await headerVolume(page).press('Home');
+  await page.waitForFunction(() => mock.heldPreviews.length === 1);
+  await page.waitForFunction(() => mock.revision === 1);
+  await draftBar(page).waitFor({ state: 'hidden' });
+  await page.evaluate(async () => {
+    mock.holdPreviews = false;
+    mock.heldPreviews.shift()();
+    await mock.flushPreview();
+  });
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0]);
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), 0);
+  assert.equal(await headerVolume(page).inputValue(), '0');
+  assert.equal(await page.getByText('音量のみ再試行').count(), 0);
+}, 'app'));
+
+test('TTS volume unlocks and can discard again after a failed clear with no reply or receipt', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.clock.install();
+  await page.evaluate(() => { mock.failVolume = true; });
+  await settingsVolume(page).fill('0.5');
+  await page.clock.runFor(300);
+  await draftBar(page).getByText('音量のみ再試行', { exact: true }).waitFor();
+  await page.evaluate(() => mock.flushPreview());
+  const before = await page.evaluate(() => {
+    mock.loseNextPreviewReply = 'clear_config_preview';
+    return { reads: mock.reads, seq: mock.sync.lastSeq };
+  });
+  const discard = draftBar(page).getByText('元に戻す', { exact: true });
+  await discard.click();
+  await ttsMenuButton(page).click();
+  assert.ok(await page.evaluate(() => mock.lostPreviewArgs.seq) > before.seq);
+  assert.equal(await headerVolume(page).isDisabled(), true);
+  assert.equal(await settingsVolume(page).isDisabled(), true);
+
+  await page.clock.runFor(13_000);
+  assert.equal(await page.evaluate(() => mock.reads), before.reads + 2);
+  assert.equal(await settingsVolume(page).isDisabled(), true);
+  await page.clock.runFor(2_000);
+  assert.equal(await page.evaluate(() => mock.reads), before.reads + 3);
+  assert.equal(await page.evaluate(() => mock.sync.lastSeq), before.seq);
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), 0.5);
+  assert.equal(await headerVolume(page).isEnabled(), true);
+  assert.equal(await settingsVolume(page).isEnabled(), true);
+  assert.equal(await settingsVolume(page).inputValue(), '0.5');
+  assert.equal(await discard.isEnabled(), true);
+
+  await discard.click();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  await ttsMenuButton(page).click();
+  assert.equal(await headerVolume(page).inputValue(), '1');
+  assert.equal(await settingsVolume(page).inputValue(), '1');
+  assert.deepEqual(await page.evaluate(() => mock.patch), {});
+}, 'app'));
+
+test('TTS volume sends the queued 0% preview and finishes flush after the 50% reply and receipt are lost', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.clock.install();
+  const slider = settingsVolume(page);
+  await slider.scrollIntoViewIfNeeded();
+  const box = await slider.boundingBox();
+  await page.mouse.move(box.x + box.width - 8, box.y + box.height / 2);
+  await page.mouse.down();
+  const reads = await page.evaluate(() => {
+    mock.loseNextPreviewReply = 'preview_config';
+    return mock.reads;
+  });
+  await slider.fill('0.5');
+  await page.clock.runFor(150);
+  assert.equal(await page.evaluate(() => mock.lostPreviewArgs.patch.tts.options.masterVolume), 0.5);
+  await slider.fill('0');
+  await page.evaluate(() => {
+    mock.previewFlushed = false;
+    void mock.flushPreview().then(
+      () => { mock.previewFlushed = true; },
+      error => { mock.previewFlushed = String(error); },
+    );
+  });
+
+  await page.clock.runFor(13_000);
+  assert.equal(await page.evaluate(() => mock.reads), reads + 2);
+  assert.deepEqual(await page.evaluate(() => mock.previews), []);
+  assert.equal(await page.evaluate(() => mock.previewFlushed), false);
+  await page.clock.runFor(2_000);
+  assert.equal(await page.evaluate(() => mock.reads), reads + 3);
+  assert.equal(await page.evaluate(() => mock.previewFlushed), true);
+  assert.deepEqual(await page.evaluate(() => mock.previews.map(({ patch }) => patch.tts.options.masterVolume)), [0]);
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), 0);
+  await page.mouse.up();
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0);
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0]);
+}, 'app'));
+
+test('TTS volume clears a reverted preview across an unrelated commit before debounce', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.evaluate(async () => {
+    mock.saved.tts.options.masterVolume = 1;
+    mock.revision++;
+    mock.receiveSnapshot(await window.__TAURI_INTERNALS__.invoke('get_config'));
+  });
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await settingsVolume(page).fill('0.5');
+  await page.clock.runFor(120);
+  await page.waitForFunction(() => mock.runtime.tts.options.masterVolume === 0.5);
+  await page.evaluate(async () => {
+    const slider = document.querySelector('#tts-master-volume');
+    slider.value = '1';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    await window.__TAURI_INTERNALS__.invoke('set_goals_show_in_app', { showInApp: true });
+    mock.receiveSnapshot(await window.__TAURI_INTERNALS__.invoke('get_config'));
+    await mock.flushPreview();
+  });
+  assert.deepEqual(await page.evaluate(() => mock.patch), {});
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.masterVolume), 1);
+  assert.equal(await page.evaluate(() => mock.runtime.goals.showInApp), true);
+}, 'app'));
+
+test('TTS volume unlocks and retries after a failed write with no reply or receipt', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await ttsMenuButton(page).click();
+  await watchDraftBar(page);
+  await page.clock.install();
+  await page.evaluate(() => { mock.failVolume = mock.loseVolumeReply = true; });
+  await headerVolume(page).press('Home');
+  await page.clock.runFor(300);
+  assert.equal(await settingsVolume(page).isDisabled(), true);
+  await page.clock.runFor(13_000);
+  assert.equal(await page.evaluate(() => mock.draftBarShown), false);
+  assert.equal(await draftBar(page).count(), 0);
+  await page.clock.runFor(2_000);
+  await draftBar(page).getByText('読み上げ音量は未保存です。', { exact: false }).waitFor();
+  assert.equal(await headerVolume(page).isEnabled(), true);
+  assert.equal(await settingsVolume(page).isEnabled(), true);
+  assert.equal(await settingsVolume(page).inputValue(), '0');
+  assert.equal((await saved(page)).tts.options.masterVolume, undefined);
+  for (const name of ['保存', '元に戻す']) {
+    assert.equal(await draftBar(page).getByText(name, { exact: true }).isEnabled(), true);
+  }
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0]);
+  await headerVolume(page).press('Escape');
+  await page.evaluate(() => { mock.failVolume = mock.loseVolumeReply = false; });
+  await draftBar(page).getByText('音量のみ再試行', { exact: true }).click();
+  await page.waitForFunction(() => mock.saved.tts.options.masterVolume === 0);
+  await draftBar(page).waitFor({ state: 'hidden' });
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0, 0]);
+}, 'app'));
+
+test('TTS header volume commit sends the pending empty preview for a reverted readName', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.evaluate(async () => {
+    mock.saved.tts.options.readName = true;
+    mock.revision++;
+    mock.receiveSnapshot(await window.__TAURI_INTERNALS__.invoke('get_config'));
+  });
+  const readName = page.locator('#read-name');
+  assert.equal(await readName.isChecked(), true);
+  await readName.uncheck();
+  await page.evaluate(() => mock.flushPreview());
+  assert.equal(await page.evaluate(() => mock.runtime.tts.options.readName), false);
+  await ttsMenuButton(page).click();
+
+  // Revert and commit in the same task so the 120 ms debounce cannot fire.
+  await page.evaluate(async () => {
+    const slider = document.querySelector('#header-tts-volume');
+    slider.value = '0.5';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    const readName = document.querySelector('#read-name');
+    readName.checked = true;
+    readName.dispatchEvent(new Event('change', { bubbles: true }));
+    await Promise.resolve(); // Let the form effect queue the reverted preview.
+    document.querySelector('button[aria-controls="tts-volume-panel"]').click();
+  });
+  await page.waitForFunction(() => !document.querySelector('#tts-master-volume').disabled);
+
+  assert.deepEqual(await page.evaluate(() => mock.volumeWrites), [0.5]);
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
+  assert.equal(await readName.isChecked(), true);
+  await page.waitForFunction(() => mock.runtime.tts.options.readName === true);
+  assert.deepEqual(await page.evaluate(() => mock.previews.at(-1).patch), {});
+}, 'app'));
+
+test('TTS settings full save unlocks and can retry after three missing receipt checks', async t => withSettings(t, async page => {
+  await openSettingsTab(page);
+  await page.clock.install();
+  await page.evaluate(() => { mock.failVolume = true; });
+  await settingsVolume(page).fill('0.5');
+  await page.clock.runFor(300);
+  await draftBar(page).getByText('音量のみ再試行', { exact: true }).waitFor();
+  await page.evaluate(() => mock.flushPreview());
+  const before = await page.evaluate(() => {
+    mock.updateError = 'saveFailed';
+    mock.loseFailedUpdateReply = true;
+    return { reads: mock.reads, seq: mock.sync.lastSeq };
+  });
+  const saveButton = draftBar(page).getByText('保存', { exact: true });
+  const discardButton = draftBar(page).getByText('元に戻す', { exact: true });
+  await saveButton.click();
+  await ttsMenuButton(page).click();
+  for (const control of [headerVolume(page), settingsVolume(page), saveButton, discardButton]) {
+    assert.equal(await control.isDisabled(), true);
+  }
+  await page.clock.runFor(13_000);
+  assert.equal(await page.evaluate(() => mock.reads), before.reads + 2);
+  assert.equal(await page.evaluate(() => mock.sync.lastSeq), before.seq);
+  assert.equal(await settingsVolume(page).isDisabled(), true);
+  await page.clock.runFor(2_000);
+  assert.equal(await page.evaluate(() => mock.reads), before.reads + 3);
+  for (const control of [headerVolume(page), settingsVolume(page), saveButton, discardButton]) {
+    assert.equal(await control.isEnabled(), true);
+  }
+  await draftBar(page).getByText(/未保存の設定変更があります.*設定を保存できませんでした/).waitFor();
+  assert.equal(await headerVolume(page).inputValue(), '0.5');
+  assert.equal(await settingsVolume(page).inputValue(), '0.5');
+  assert.equal((await saved(page)).tts.options.masterVolume, undefined);
+  assert.equal(await writes(page), 0);
+
+  await ttsMenuButton(page).click();
+  await page.evaluate(() => { mock.updateError = null; });
+  await saveButton.click();
+  await draftBar(page).waitFor({ state: 'hidden' });
+  assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
+  assert.equal(await writes(page), 1);
 }, 'app'));

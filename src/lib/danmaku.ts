@@ -65,12 +65,13 @@ export function loadDanmakuSettings(): DanmakuSettings {
   }
 }
 
-export function saveDanmakuSettings(s: DanmakuSettings): void {
-  if (typeof window === 'undefined') return;
+export function saveDanmakuSettings(s: DanmakuSettings): boolean {
+  if (typeof window === 'undefined') return false;
 
   try {
     localStorage.setItem(DANMAKU_STORAGE_KEY, JSON.stringify(clampDanmakuSettings(s)));
+    return true;
   } catch {
-    // localStorage can fail in private mode or when storage quota is exhausted.
+    return false;
   }
 }

@@ -1,6 +1,8 @@
 import type { ChannelConfig, ChannelOverrides, ChannelTtsVoice, ChannelsCommit, TtsEngineSpeaker } from './ipc';
 
-export type TtsBackend = 'bouyomi' | 'voicevox' | 'webSpeech' | 'none';
+import type { Engine } from './ttsEngines';
+type BackendSelection = TtsBackend | readonly Engine[];
+export type TtsBackend = 'bouyomi' | 'voicevox' | 'assistantSeika' | 'webSpeech' | 'none';
 
 /**
  * ダイアログの状態。`voice` は選択肢の value(棒読みちゃんは数値入力なので number か、消すと null)。
@@ -10,6 +12,8 @@ export interface OverridesForm {
   ttsDisabled: boolean;
   /** 効果音を鳴らさない(false だけを保存する。チェックなし = 全体に従う)。 */
   soundDisabled: boolean;
+  seikaCid?: string;
+  voices?: Partial<Record<Engine, string>>;
   voice: string | number | null | undefined;
 }
 
@@ -25,46 +29,74 @@ export interface VoiceSources {
   saved?: string;
 }
 
+/** ASCII 数字だけを受け付ける。先に Number() へ通すと上限超過の小数や極小の負数が丸められて通る。 */
+export function parseCid(value: unknown): number | null {
+  const s = String(value).trim();
+  if (!/^\d+$/.test(s)) return null;
+  const cid = Number(s);
+  return cid <= 4294967295 ? cid : null;
+}
+
+export function validCid(value: unknown) {
+  return value == null || String(value).trim() === '' || parseCid(value) !== null;
+}
+
 export const FOLLOW_GLOBAL_LABEL = '全体に従う';
 
 function voiceValue(voice: ChannelTtsVoice | undefined, backend: TtsBackend): string {
   if (!voice) return '';
+  if (backend === 'assistantSeika') return String(voice.assistantSeikaCid ?? '');
   if (backend === 'voicevox') return voice.voicevoxSpeaker === undefined ? '' : String(voice.voicevoxSpeaker);
   if (backend === 'bouyomi') return voice.bouyomiVoice === undefined ? '' : String(voice.bouyomiVoice);
   if (backend === 'webSpeech') return voice.webSpeechVoice ?? '';
   return '';
 }
 
-export function toFormState(overrides: ChannelOverrides | undefined, backend: TtsBackend): OverridesForm {
+export function toFormState(overrides: ChannelOverrides | undefined, backend: BackendSelection): OverridesForm {
   return {
     ttsDisabled: overrides?.ttsEnabled === false,
     soundDisabled: overrides?.soundEnabled === false,
-    voice: voiceValue(overrides?.ttsVoice, backend),
+    ...(overrides?.ttsVoice?.assistantSeikaCid != null && { seikaCid: String(overrides.ttsVoice.assistantSeikaCid) }),
+    voice: typeof backend === 'string' ? voiceValue(overrides?.ttsVoice, backend) : '',
+    ...(typeof backend !== 'string' && {
+      voices: Object.fromEntries(backend.map(key => [key, voiceValue(overrides?.ttsVoice, key)])),
+    }),
   };
 }
 
 /** 空の声と「読む」(true)は送らない。他 backend の声は `prev` のまま残す。 */
 export function fromFormState(
   form: OverridesForm,
-  backend: TtsBackend,
+  backend: BackendSelection,
   prev?: ChannelOverrides,
 ): ChannelOverrides {
   const out: ChannelOverrides = {};
   if (form.ttsDisabled) out.ttsEnabled = false;
   if (form.soundDisabled) out.soundEnabled = false;
   const voice: ChannelTtsVoice = { ...prev?.ttsVoice };
-  if (backend === 'voicevox') delete voice.voicevoxSpeaker;
-  else if (backend === 'bouyomi') delete voice.bouyomiVoice;
-  else if (backend === 'webSpeech') delete voice.webSpeechVoice;
-  const raw = form.voice === null || form.voice === undefined ? '' : String(form.voice);
-  if (raw.trim() !== '') {
-    if (backend === 'webSpeech') voice.webSpeechVoice = raw;
-    else {
-      const n = Number(raw);
-      if (Number.isInteger(n)) {
-        if (backend === 'voicevox') voice.voicevoxSpeaker = n;
-        else if (backend === 'bouyomi') voice.bouyomiVoice = n;
+  // 単一方式の旧フォームでは CID だけ独立した欄だった。
+  const fields: OverridesForm['voices'] = {};
+  if (typeof backend === 'string') {
+    if (backend !== 'none' && backend !== 'assistantSeika') fields[backend] = String(form.voice ?? '');
+    if (form.seikaCid !== undefined) fields.assistantSeika = form.seikaCid;
+  } else {
+    for (const key of backend) fields[key] = form.voices?.[key] ?? '';
+  }
+  for (const [key, raw] of Object.entries(fields)) {
+    if (key === 'assistantSeika') {
+      if (!raw.trim()) delete voice.assistantSeikaCid;
+      else {
+        const cid = parseCid(raw);
+        if (cid === null) throw new RangeError('AssistantSeika CID');
+        voice.assistantSeikaCid = cid;
       }
+    } else if (key === 'webSpeech') {
+      if (raw.trim()) voice.webSpeechVoice = raw;
+      else delete voice.webSpeechVoice;
+    } else {
+      const field = key === 'voicevox' ? 'voicevoxSpeaker' : 'bouyomiVoice';
+      if (raw.trim() && Number.isInteger(Number(raw))) voice[field] = Number(raw);
+      else delete voice[field];
     }
   }
   if (Object.keys(voice).length > 0) out.ttsVoice = voice;
@@ -79,13 +111,27 @@ export function reapplyPendingForm(
   previousBase: OverridesForm,
   pending: OverridesForm,
   nextBase: OverridesForm,
-  backendChanged: boolean,
+  previous: boolean | BackendSelection, next?: BackendSelection,
 ): OverridesForm {
+  const flags = {
+    ttsDisabled: pending.ttsDisabled !== previousBase.ttsDisabled ? pending.ttsDisabled : nextBase.ttsDisabled,
+    soundDisabled: pending.soundDisabled !== previousBase.soundDisabled ? pending.soundDisabled : nextBase.soundDisabled,
+  };
+  if (typeof previous === 'object' && typeof next === 'object') {
+    const voices = { ...nextBase.voices };
+    for (const key of next) {
+      if (previous.includes(key) && pending.voices?.[key] !== previousBase.voices?.[key]) {
+        voices[key] = pending.voices?.[key];
+      }
+    }
+    return { ...nextBase, ...flags, voices };
+  }
+  const backendChanged = typeof previous === 'boolean' ? previous : previous !== next;
+  const seikaCid = pending.seikaCid !== previousBase.seikaCid ? pending.seikaCid : nextBase.seikaCid;
   const voiceChanged = String(pending.voice ?? '') !== String(previousBase.voice ?? '');
   return {
-    ttsDisabled: pending.ttsDisabled !== previousBase.ttsDisabled ? pending.ttsDisabled : nextBase.ttsDisabled,
-    soundDisabled:
-      pending.soundDisabled !== previousBase.soundDisabled ? pending.soundDisabled : nextBase.soundDisabled,
+    ...flags,
+    ...(seikaCid !== undefined && { seikaCid }),
     voice: voiceChanged && !backendChanged ? pending.voice : nextBase.voice,
   };
 }

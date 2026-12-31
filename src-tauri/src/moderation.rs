@@ -41,6 +41,12 @@ pub struct Moderator {
 }
 
 impl Moderator {
+    pub(crate) fn replace_rules(&mut self, rules: Self) {
+        self.ng_words = rules.ng_words;
+        self.ng_users = rules.ng_users;
+        self.highlights = rules.highlights;
+    }
+
     /// 設定から正規表現をコンパイルして生成する。
     ///
     /// 不正な正規表現は警告ログを出してスキップ(全体は止めない)。

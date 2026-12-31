@@ -89,6 +89,7 @@ impl LiveTracker {
                 }
                 *self = LiveTracker::Live(id.to_string());
                 Some(LiveEvent::Started(LiveStream {
+                    orientation: Default::default(),
                     platform: Platform::Twitch,
                     channel_identifier: identifier.to_string(),
                     stream_id: id.to_string(),

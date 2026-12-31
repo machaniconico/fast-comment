@@ -16,3 +16,5 @@ config.local.json
 .omc/
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
+
+/vendor/live2d-framework/

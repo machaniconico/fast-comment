@@ -24,6 +24,14 @@
   let label = $state('');
   let memo = $state('');
   let ttsMuted = $state(false);
+  import { validCid } from './channelOverrides';
+  // 「1e」「-」なども value は空になる。badInput は無効値 'NaN' として持ち、空欄(継承)と区別する。
+  let seikaCid = $state('');
+  let seikaCidEl: HTMLInputElement | undefined = $state();
+  // 別ユーザーの読み込みや解除で空へ戻した時、value は '' のまま変わらないので残った無効文字を消す。
+  $effect(() => {
+    if (seikaCid === '' && seikaCidEl?.validity.badInput) seikaCidEl.value = '';
+  });
   let voicevoxSpeaker = $state('');
   let bouyomiVoice = $state('');
   let webSpeechVoice = $state('');
@@ -81,6 +89,7 @@
   function voiceOf(rec: ListenerRecord | null) {
     const v = rec?.ttsVoice;
     return {
+      seikaCid: String(v?.assistantSeikaCid ?? ''),
       voicevoxSpeaker: v?.voicevoxSpeaker != null ? String(v.voicevoxSpeaker) : '',
       bouyomiVoice: v?.bouyomiVoice != null ? String(v.bouyomiVoice) : '',
       webSpeechVoice: v?.webSpeechVoice ?? '',
@@ -98,6 +107,7 @@
   function voiceDirty(): boolean {
     const b = voiceOf(record);
     return (
+      seikaCid !== b.seikaCid ||
       voicevoxSpeaker !== b.voicevoxSpeaker ||
       bouyomiVoice !== b.bouyomiVoice ||
       webSpeechVoice !== b.webSpeechVoice ||
@@ -116,6 +126,7 @@
 
   function fillVoice(rec: ListenerRecord | null) {
     const v = voiceOf(rec);
+    seikaCid = v.seikaCid;
     voicevoxSpeaker = v.voicevoxSpeaker;
     bouyomiVoice = v.bouyomiVoice;
     webSpeechVoice = v.webSpeechVoice;
@@ -168,8 +179,9 @@
     try {
       const speaker = optNum(voicevoxSpeaker, true);
       const voice = clear
-        ? null
+        ? { rate: null, pitch: null } // Rust 側は rate / pitch の省略を「維持」と扱うため、明示的な null で解除する
         : {
+            assistantSeikaCid: optNum(seikaCid, true),
             voicevoxSpeaker: speaker != null && speaker >= 0 ? speaker : null,
             bouyomiVoice: optNum(bouyomiVoice, true),
             webSpeechVoice: webSpeechVoice.trim() || null,
@@ -499,6 +511,10 @@
           <label class="uc-field">Web Speech 音声名
             <input type="text" bind:value={webSpeechVoice} placeholder="既定" maxlength="200" disabled={!ready} />
           </label>
+          <label class="uc-field">AssistantSeika CID
+            <input type="number" min="0" max="4294967295" step="1" bind:this={seikaCidEl} value={seikaCid === 'NaN' ? '' : seikaCid} oninput={e => seikaCid = e.currentTarget.validity.badInput ? 'NaN' : e.currentTarget.value} placeholder="全体に従う" disabled={!ready} />
+          </label>
+          {#if !validCid(seikaCid)}<span role="alert">CID は 0〜4294967295 の整数です。</span>{/if}
           <label class="uc-field">速度(0.5〜2.0、VOICEVOX 系にも効く)
             <input type="number" min="0.5" max="2" step="0.1" bind:value={voiceRate} placeholder="1.0" disabled={!ready} />
           </label>
@@ -507,12 +523,12 @@
           </label>
         </div>
         <div class="uc-actions">
-          <button type="button" class="uc-btn" onclick={() => saveVoice(false)} disabled={!ready}>声を保存</button>
+          <button type="button" class="uc-btn" onclick={() => saveVoice(false)} disabled={!ready || !validCid(seikaCid)}>保存</button>
           <button type="button" class="uc-btn" onclick={() => saveVoice(true)} disabled={!ready || !record?.ttsVoice}>声設定を解除</button>
         </div>
 
         <div class="uc-actions">
-          <button type="button" class="uc-btn primary" onclick={save} disabled={!ready}>保存</button>
+          <button type="button" class="uc-btn primary" onclick={save} disabled={!ready}>プロフィールを保存</button>
           <button type="button" class="uc-btn danger" onclick={addNg} disabled={ngAdded}>
             {ngAdded ? 'NGに追加済み' : 'NGユーザーに追加'}
           </button>

@@ -3,21 +3,25 @@
   import type { ChannelConfig, ChannelsCommit, TtsEngineSpeaker } from '../ipc';
   import { configChangedError, getConfigSnapshot, probeTtsEngine, setChannelOverrides } from '../ipc';
   import {
-    fromFormState,
+    validCid, fromFormState,
     reapplyPendingForm,
     toFormState,
     voiceOptions,
     type OverridesForm,
-    type TtsBackend,
   } from '../channelOverrides';
 
+  import { usedEngines, type Engine } from '../ttsEngines';
+  import { draft } from '../settingsDraft.svelte';
+  import type { AppConfig } from '../ipc';
+
   let {
-    channel,
+    channel, preview,
     label,
     onclose,
     onsaved,
   }: {
     channel: ChannelConfig;
+    preview?: AppConfig;
     label: string;
     onclose: () => void;
     onsaved: (commit: ChannelsCommit) => void;
@@ -26,12 +30,13 @@
   const key = $derived(`${channel.platform}:${channel.identifier}`);
 
   let revision: number | null = $state(null);
-  let backend: TtsBackend = $state('none');
+  let engines = $state<Engine[]>([]);
   let loaded: ChannelConfig | null = $state(null);
   const current = $derived(loaded ?? channel);
+
   let missing = $state(false);
   let speakersFailed = $state(false);
-  let savedVoice = $state('');
+  let savedVoices = $state<OverridesForm['voices']>({});
   let baseForm = toFormState(undefined, 'none');
   let form: OverridesForm = $state({ ttsDisabled: false, soundDisabled: false, voice: '' });
   let speakers: TtsEngineSpeaker[] = $state([]);
@@ -39,37 +44,40 @@
   let error = $state('');
   let saving = $state(false);
 
-  const options = $derived(voiceOptions(backend, { speakers, webVoices, saved: savedVoice }));
+  const voices = $derived(form.voices ?? {});
+  let request = 0;
 
   // 開いた時(と Stale 後)の revision を基準にする。Stale 後は `pending`(利用者の未保存の入力)を
   // 読み直した基準の上に載せ直すので、もう一度「保存」すれば選んだ値が新しい revision へ保存される。
   async function load(pending?: OverridesForm) {
+    const seq = ++request;
     const snap = await getConfigSnapshot();
     if (!snap) return;
-    const prevBackend = backend;
+    const previous = engines;
     revision = snap.revision;
-    backend = snap.config.tts.backend;
+    const cfg = draft.revision === revision ? preview ?? draft.effective ?? snap.config : snap.config;
+    engines = [...usedEngines(cfg.tts.backend, cfg.mascot?.characters)];
     loaded = snap.config.channels.find((c) => `${c.platform}:${c.identifier}` === key) ?? null;
     missing = loaded === null;
     if (missing) {
       error = '';
       return;
     }
-    const base = toFormState(current.overrides, backend);
-    form = pending ? reapplyPendingForm(baseForm, pending, base, prevBackend !== backend) : { ...base };
+    const base = toFormState(current.overrides, engines);
+    form = pending ? reapplyPendingForm(baseForm, pending, base, previous, engines) : structuredClone(base);
     baseForm = base;
-    savedVoice = form.voice === null || form.voice === undefined ? '' : String(form.voice);
-    const o = snap.config.tts.options;
-    if (backend === 'voicevox') {
-      speakersFailed = false;
+    savedVoices = { ...form.voices };
+    const o = cfg.tts.options;
+    if (engines.includes('webSpeech')) refreshWebVoices();
+    speakersFailed = false;
+    speakers = [];
+    if (engines.includes('voicevox')) {
       try {
-        speakers = (await probeTtsEngine(o.voicevoxEngine ?? 'voicevox', o.voicevoxUrl ?? '')).speakers;
+        const result = await probeTtsEngine(o.voicevoxEngine ?? 'voicevox', o.voicevoxUrl ?? '', false);
+        if (seq === request) speakers = result.speakers;
       } catch {
-        speakers = [];
-        speakersFailed = true;
+        if (seq === request) speakersFailed = true;
       }
-    } else if (backend === 'webSpeech') {
-      refreshWebVoices();
     }
   }
 
@@ -80,10 +88,17 @@
   }
 
   onMount(() => {
+    const trigger = document.activeElement;
+    const dialog = document.querySelector<HTMLElement>('.ov-dialog');
+    dialog?.focus();
     void load();
     const synth = typeof window !== 'undefined' && 'speechSynthesis' in window ? window.speechSynthesis : null;
     synth?.addEventListener('voiceschanged', refreshWebVoices);
-    return () => synth?.removeEventListener('voiceschanged', refreshWebVoices);
+    return () => {
+      request++;
+      synth?.removeEventListener('voiceschanged', refreshWebVoices);
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    };
   });
 
   async function save() {
@@ -91,12 +106,12 @@
     saving = true;
     error = '';
     try {
-      const commit = await setChannelOverrides(key, fromFormState(form, backend, current.overrides), revision);
+      const commit = await setChannelOverrides(key, fromFormState(form, engines, current.overrides), revision);
       if (commit) onsaved(commit);
       onclose();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (msg.includes(configChangedError)) {
+      if (msg.includes(configChangedError) || (e as { code?: string })?.code === "revisionConflict") {
         error = configChangedError;
         await load({ ...form });
       } else {
@@ -147,27 +162,39 @@
       </select>
     </label>
 
+    {#each engines as backend (backend)}
+    {#if backend !== 'assistantSeika'}
+    {@const options = voiceOptions(backend, { speakers, webVoices, saved: savedVoices?.[backend] })}
     <label class="ov-row">
-      <span>声</span>
+      <span>{backend === 'bouyomi' ? '棒読みちゃん声質' : backend === 'voicevox' ? 'VOICEVOX 話者' : 'Web Speech 音声'}</span>
       {#if backend === 'bouyomi'}
         <input
           type="number"
           step="1"
-          aria-label="声"
-          placeholder="全体に従う"
+          aria-label="棒読みちゃん声質"
+          placeholder="空欄は全体、0 は棒読みちゃん既定"
           title="空欄は全体に従う、0 は棒読みちゃん既定"
-          bind:value={form.voice}
+          value={voices[backend] ?? ''} oninput={e => voices[backend] = e.currentTarget.value}
           disabled={missing || form.ttsDisabled}
         />
       {:else}
-        <select aria-label="声" bind:value={form.voice} disabled={missing || backend === 'none' || form.ttsDisabled}>
+        <select aria-label={backend === 'voicevox' ? 'VOICEVOX 話者' : 'Web Speech 音声'} bind:value={voices[backend]} disabled={missing || form.ttsDisabled}>
           {#each options as o (o.value)}
             <option value={o.value}>{o.label}</option>
           {/each}
         </select>
       {/if}
     </label>
-    {#if backend === 'voicevox' && speakersFailed}
+    {:else}
+      <label class="ov-row"><span>AssistantSeika CID</span>
+        <!-- 「1e」「-」なども value は空になる。badInput は無効値 'NaN' として持ち、空欄(継承)と区別する -->
+        <input type="number" min="0" max="4294967295" step="1" placeholder="空欄は全体に従う" value={voices.assistantSeika === 'NaN' ? '' : voices.assistantSeika ?? ''}
+          oninput={e => voices.assistantSeika = e.currentTarget.validity.badInput ? 'NaN' : e.currentTarget.value} disabled={missing || form.ttsDisabled} />
+      </label>
+      {#if !validCid(voices.assistantSeika)}<p role="alert" class="ov-error">CID は 0〜4294967295 の整数で指定してください。</p>{/if}
+    {/if}
+    {/each}
+    {#if engines.includes('voicevox') && speakersFailed}
       <p class="ov-error">話者一覧を取得できませんでした</p>
     {/if}
 
@@ -183,7 +210,7 @@
 
     <div class="ov-actions">
       <button type="button" class="ov-btn" onclick={onclose}>キャンセル</button>
-      <button type="button" class="ov-btn primary" disabled={revision === null || saving || missing} onclick={save}>保存</button>
+      <button type="button" class="ov-btn primary" disabled={revision === null || saving || missing || !validCid(voices.assistantSeika)} onclick={save}>保存</button>
     </div>
   </div>
 </div>
@@ -206,6 +233,9 @@
     background: rgba(0,0,0,0.5);
   }
   .ov-dialog {
+    box-sizing: border-box;
+    max-height: calc(100dvh - 32px);
+    overflow: auto;
     width: min(360px, calc(100vw - 32px));
     padding: 16px;
     background: #222;
@@ -242,4 +272,9 @@
   .ov-btn:disabled { opacity: 0.5; cursor: not-allowed; }
   :global(.app[data-theme='light']) .ov-dialog { background: #fff; color: #111827; border-color: rgba(15,23,42,0.14); }
   :global(.app[data-theme='light']) .ov-sub { color: #52606d; }
+  .ov-row select, .ov-row input[type=number], .ov-btn { min-height: 44px; min-width: 0; box-sizing: border-box; }
+  @media (max-width: 460px) {
+    .ov-row { flex-direction: column; align-items: stretch; gap: 8px; margin-bottom: 16px; }
+    .ov-row select, .ov-row input[type=number] { max-width: 100%; }
+  }
 </style>

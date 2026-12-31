@@ -37,6 +37,7 @@
     },
     "resources": {
       "../templates": "templates",
+      "../guides": "guides",
       "../THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
       "../LICENSE": "LICENSE.txt"
     },

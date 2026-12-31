@@ -6,16 +6,19 @@
   "packageManager": "pnpm@11.4.0",
   "scripts": {
     "dev": "vite",
+    "fetch:live2d": "node scripts/fetch-live2d-framework.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "svelte-check --tsconfig ./tsconfig.json && vite build && node --test src/lib/backup.test.ts src/lib/channelOverrides.test.ts src/lib/displayFilter.test.ts src/lib/templateCatalog.test.ts src/lib/moderationActions.test.ts src/lib/moderationEvents.test.ts src/lib/xAutopost.test.ts src/lib/appUpdate.test.ts src/lib/achievementQueue.test.ts src/lib/achievementsUi.test.ts src/lib/integrations.test.ts src/lib/twitcasting.test.ts src/lib/twitcastingId.test.ts src/lib/soundEffects.test.ts src/lib/pollView.test.ts src/lib/settingsFilter.test.ts src/lib/settingsOpen.test.ts src/lib/configPortability.test.ts src/lib/listenerDonation.test.ts templates/poll.test.mjs templates/goals/app.test.mjs templates/danmaku/app.test.mjs templates/obsModeration.test.mjs templates/obsAttrs.test.mjs templates/ttsAudio.test.mjs templates/ttsSettings.test.mjs templates/trophy.test.mjs templates/effects.test.mjs scripts/smoke/minisign.test.mjs",
+    "test": "svelte-check --tsconfig ./tsconfig.json && vite build && node --test src/mascot/psd/yukariPreset.test.ts src/lib/ttsEngines.test.ts src/lib/channelOverridesSeika.test.ts src/lib/settingsForm.test.ts src/mascot/live2d/paramMapping.test.ts src/mascot/psd/psdRig.test.ts src/lib/backup.test.ts src/lib/channelOverrides.test.ts src/lib/displayFilter.test.ts src/lib/templateCatalog.test.ts src/lib/moderationActions.test.ts src/lib/moderationEvents.test.ts src/lib/xAutopost.test.ts src/lib/appUpdate.test.ts src/lib/achievementQueue.test.ts src/lib/achievementsUi.test.ts src/lib/integrations.test.ts src/lib/twitcasting.test.ts src/lib/twitcastingId.test.ts src/lib/soundEffects.test.ts src/lib/pollView.test.ts src/lib/settingsFilter.test.ts src/lib/settingsOpen.test.ts src/lib/configPortability.test.ts src/lib/listenerDonation.test.ts templates/poll.test.mjs templates/participation.test.mjs templates/goals/app.test.mjs templates/danmaku/app.test.mjs templates/obsModeration.test.mjs templates/obsAttrs.test.mjs templates/ttsAudio.test.mjs templates/ttsSettings.test.mjs templates/trophy.test.mjs templates/effects.test.mjs scripts/smoke/minisign.test.mjs",
     "smoke": "node scripts/smoke/smoke.mjs",
     "tauri": "tauri",
     "licenses": "node scripts/licenses/generate.mjs",
-    "test:browser": "node --test scripts/settings/oauth.test.mjs"
+    "test:browser": "node --test scripts/settings/oauth.test.mjs",
+    "test:seika": "playwright test --config scripts/settings/playwright.config.ts"
   },
   "devDependencies": {
+    "@playwright/test": "1.62.1",
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
     "@tauri-apps/cli": "^2.12.0",
     "playwright": "1.62.1",
@@ -28,6 +31,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2.12.0",
     "@tauri-apps/plugin-process": "2.4.0",
-    "@tauri-apps/plugin-updater": "2.14.1"
+    "@tauri-apps/plugin-updater": "2.14.1",
+    "ag-psd": "^34.4.1"
   }
 }

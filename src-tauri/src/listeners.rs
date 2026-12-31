@@ -17,12 +17,19 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TtsVoiceOverride {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub assistant_seika_cid: Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
     pub voicevox_speaker: Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
     pub bouyomi_voice: Option<i32>,
+    #[serde(skip_serializing_if="Option::is_none")]
     pub web_speech_voice: Option<String>,
     #[serde(deserialize_with = "deserialize_rate")]
+    #[serde(skip_serializing_if="Option::is_none")]
     pub rate: Option<f32>,
     #[serde(deserialize_with = "deserialize_pitch")]
+    #[serde(skip_serializing_if="Option::is_none")]
     pub pitch: Option<f32>,
 }
 
@@ -40,6 +47,26 @@ impl TtsVoiceOverride {
         self.rate = clamp_value(self.rate, 0.5, 2.0);
         self.pitch = clamp_value(self.pitch, 0.0, 2.0);
     }
+}
+
+/// `set_listener_voice` の入力。rate / pitch は省略(外側が None)なら保存値を維持し、
+/// 明示的な null(`Some(None)`)なら解除する。他の項目は省略・null とも解除。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TtsVoicePatch {
+    #[serde(deserialize_with = "deserialize_present")]
+    rate: Option<Option<f32>>,
+    #[serde(deserialize_with = "deserialize_present")]
+    pitch: Option<Option<f32>>,
+    #[serde(flatten)]
+    voice: TtsVoiceOverride,
+}
+
+/// キーがある時だけ呼ばれるので、null も `Some(None)` として省略と区別できる。
+fn deserialize_present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<f32>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +415,23 @@ impl ListenerStore {
         let result = record.clone();
         records.changed();
         result
+    }
+
+    pub fn set_voice_fields(
+        &self,
+        platform: &str,
+        author_id: &str,
+        patch: Option<TtsVoicePatch>,
+    ) -> ListenerRecord {
+        let prev = self
+            .get(platform, author_id)
+            .and_then(|r| r.tts_voice)
+            .unwrap_or_default();
+        let patch = patch.unwrap_or_default();
+        let mut v = patch.voice;
+        v.rate = patch.rate.unwrap_or(prev.rate);
+        v.pitch = patch.pitch.unwrap_or(prev.pitch);
+        self.set_voice(platform, author_id, (v != Default::default()).then_some(v))
     }
 
     pub fn set_voice(
@@ -958,6 +1002,7 @@ mod tests {
             "twitch",
             "user",
             Some(TtsVoiceOverride {
+                assistant_seika_cid: None,
                 voicevox_speaker: Some(9),
                 bouyomi_voice: Some(2),
                 web_speech_voice: Some("voice".into()),
@@ -990,6 +1035,84 @@ mod tests {
             .unwrap()
             .tts_voice
             .is_none());
+    }
+
+    fn patch_voice(store: &ListenerStore, voice: serde_json::Value) -> Option<TtsVoiceOverride> {
+        store
+            .set_voice_fields("twitch", "user", serde_json::from_value(voice).unwrap())
+            .tts_voice
+    }
+
+    fn store_with_rate_and_pitch(dir: &TestDir) -> ListenerStore {
+        let store = dir.store();
+        let voice = patch_voice(&store, serde_json::json!({"rate":1.5,"pitch":0.75})).unwrap();
+        assert_eq!((voice.rate, voice.pitch), (Some(1.5), Some(0.75)));
+        store
+    }
+
+    #[test]
+    fn listener_voice_fields_keep_omitted_rate_and_pitch() {
+        let dir = TestDir::new();
+        let store = store_with_rate_and_pitch(&dir);
+        for (input, cid, bouyomi) in [
+            (serde_json::json!({"assistantSeikaCid":0}), Some(0), None),
+            (serde_json::json!({"bouyomiVoice":5}), None, Some(5)),
+            (serde_json::json!({}), None, None),
+            (serde_json::Value::Null, None, None),
+        ] {
+            let voice = patch_voice(&store, input).unwrap();
+            assert_eq!((voice.rate, voice.pitch), (Some(1.5), Some(0.75)));
+            assert_eq!((voice.assistant_seika_cid, voice.bouyomi_voice), (cid, bouyomi));
+        }
+    }
+
+    #[test]
+    fn listener_voice_fields_clear_explicit_null_rate_and_pitch() {
+        let dir = TestDir::new();
+        let store = store_with_rate_and_pitch(&dir);
+        let voice = patch_voice(&store, serde_json::json!({"rate":null})).unwrap();
+        assert_eq!((voice.rate, voice.pitch), (None, Some(0.75)));
+        assert!(patch_voice(&store, serde_json::json!({"pitch":null})).is_none());
+
+        patch_voice(&store, serde_json::json!({"rate":1.5,"pitch":0.75}));
+        // UserCard.svelte が全欄を空にして保存した時の形。
+        let all_null = serde_json::json!({
+            "assistantSeikaCid":null,"voicevoxSpeaker":null,"bouyomiVoice":null,
+            "webSpeechVoice":null,"rate":null,"pitch":null
+        });
+        assert!(patch_voice(&store, all_null).is_none());
+        store.flush().unwrap();
+        assert!(dir.store().get("twitch", "user").unwrap().tts_voice.is_none());
+    }
+
+    #[test]
+    fn listener_voice_fields_change_rate_and_pitch_independently_of_engine_voices() {
+        let dir = TestDir::new();
+        let store = store_with_rate_and_pitch(&dir);
+        let voice = patch_voice(
+            &store,
+            serde_json::json!({"assistantSeikaCid":0,"bouyomiVoice":5,"rate":null}),
+        )
+        .unwrap();
+        assert_eq!((voice.assistant_seika_cid, voice.bouyomi_voice), (Some(0), Some(5)));
+        assert_eq!((voice.rate, voice.pitch), (None, Some(0.75)));
+        let voice = patch_voice(
+            &store,
+            serde_json::json!({
+                "assistantSeikaCid":0,"voicevoxSpeaker":3,"webSpeechVoice":"voice","rate":9,"pitch":null
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            voice,
+            TtsVoiceOverride {
+                assistant_seika_cid: Some(0),
+                voicevox_speaker: Some(3),
+                web_speech_voice: Some("voice".into()),
+                rate: Some(2.0),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

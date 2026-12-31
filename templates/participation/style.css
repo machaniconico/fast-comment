@@ -1,0 +1,57 @@
+html, body {
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+  font: 18px/1.4 "Yu Gothic UI", Meiryo, system-ui, "Segoe UI Emoji", sans-serif;
+  color: #f7faff;
+  font-variant-numeric: tabular-nums;
+}
+
+main {
+  margin: 12px;
+  max-width: 450px;
+  padding: 14px 18px;
+  background: rgba(16, 20, 26, .90);
+  border: 1px solid rgba(255, 255, 255, .2);
+  border-radius: 16px;
+  box-shadow: 0 3px 10px #0004;
+}
+
+section + section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #ffffff38;
+}
+
+h1, h2 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 0 0 6px;
+  line-height: 28px;
+  letter-spacing: .06em;
+}
+
+h1 { color: #82f0cf; font-size: 21px; }
+h2 { color: #d0dbea; font-size: 17px; }
+span, p { font-size: 15px; letter-spacing: normal; }
+ul, ol, p { margin: 0; padding: 0; }
+ul { list-style: none; font-weight: 700; }
+ol { padding-left: 2em; }
+li::marker { color: #bdd0e4; font-size: 16px; }
+li, p { line-height: 28px; }
+bdi {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  unicode-bidi: isolate;
+}
+p { color: #c2cede; }
+p:empty { display: none; }
+
+@media (max-height: 379px) {
+  main { padding: 10px 14px; }
+  section + section { margin-top: 8px; padding-top: 6px; }
+}
