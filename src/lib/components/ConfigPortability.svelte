@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { draft } from '../settingsDraft.svelte';
   import { exportConfig, importConfig, type ExportedConfig } from '../ipc';
   import { configReloadMessage, configSync } from '../configSync.svelte';
   import { importMessage } from '../configPortability';
@@ -179,7 +180,7 @@
 
     const ok = typeof window === 'undefined'
       ? true
-      : window.confirm('現在の設定をバックアップJSONの内容で上書きします。続行しますか？');
+      : window.confirm('現在の設定をバックアップJSONの内容で上書きします。' + (draft.dirty ? '未保存の設定変更も破棄します。' : '') + '続行しますか？');
     if (!ok) return;
 
     configSync.importing = 'all';
@@ -195,6 +196,7 @@
         return;
       }
 
+      draft.imported();
       const reloaded = !!(await onImported?.());
       const message = importMessage(result, parsed.appearance !== undefined, reloaded);
       if (message) showSuccess(message);

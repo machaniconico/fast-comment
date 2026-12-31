@@ -14,7 +14,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import type { ChatMessage } from '../types';
-  import { startChatListener, onChatBatch, offChatBatch } from '../ipc';
+  import { getDanmakuPreview, type DanmakuPreview, startChatListener, onChatBatch, offChatBatch } from '../ipc';
   import {
     clampDanmakuSettings,
     DANMAKU_SETTINGS_EVENT,
@@ -229,11 +229,16 @@
         typeof window !== 'undefined' &&
         !!(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
       if (isTauri) {
-        unlistenSettings = await listen<Partial<DanmakuSettings>>(DANMAKU_SETTINGS_EVENT, (e) => {
-          settings = clampDanmakuSettings({ ...settings, ...(e.payload || {}) });
+        let epoch = -1, seq = -1;
+        function receive(next: DanmakuPreview | null) {
+          if (!next || next.epoch < epoch || (next.epoch === epoch && next.seq <= seq)) return;
+          ({ epoch, seq } = next);
+          settings = next.settings ? clampDanmakuSettings(next.settings) : loadDanmakuSettings();
           recomputeLanes();
           if (items.length > settings.maxActive) items.splice(0, items.length - settings.maxActive);
-        });
+        }
+        unlistenSettings = await listen<DanmakuPreview>(DANMAKU_SETTINGS_EVENT, e => receive(e.payload));
+        receive(await getDanmakuPreview());
       }
     } catch (e) {
       console.warn('[danmaku] settings listener failed', e);

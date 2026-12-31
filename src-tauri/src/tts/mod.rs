@@ -13,10 +13,16 @@
 pub mod bouyomi;
 pub mod params;
 pub mod queue;
+pub mod seika;
+pub(crate) mod seika_launcher;
 pub mod template;
 pub mod voicevox;
+pub mod voicevox_launcher;
 pub mod wav;
 pub mod worker;
+pub mod zundamon;
+
+pub(crate) const TTS_TEST_MESSAGE_ID: &str = "tts-connection-test";
 
 /// max_length == 0(無制限)の場合に適用する安全上限。
 ///
@@ -33,7 +39,12 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-use crate::config::{AppConfig, ChannelOverrides, ChannelTtsVoice, TtsBackendKind, TtsConfig, TtsDictEntry, TtsOptions};
+use crate::config::{
+    AppConfig, ChannelOverrides, ChannelTtsVoice, TtsBackendKind, TtsConfig, TtsDictEntry,
+    TtsOptions,
+};
+use crate::config::{MascotConfig, MascotId, MascotRepeatMode, VoicevoxEngineKind};
+pub use crate::format_tts_test;
 use crate::listeners::TtsVoiceOverride;
 use crate::model::{ChatMessage, Fragment, MessageKind};
 
@@ -55,7 +66,7 @@ impl WebSpeechPayload {
             text: text.to_string(),
             rate: voice.rate.unwrap_or(opt.web_speech_rate),
             pitch: voice.pitch.unwrap_or(opt.web_speech_pitch),
-            volume: opt.web_speech_volume,
+            volume: opt.web_speech_volume.clamp(0.0, 1.0) * opt.master_volume.unwrap_or(1.0),
             voice: voice
                 .web_speech_voice
                 .unwrap_or_else(|| opt.web_speech_voice.clone()),
@@ -105,12 +116,34 @@ pub fn emit_tts_queue_state(app: &AppHandle, payload: TtsQueueStatePayload) {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPayload {
+    pub utterance_id: String,
+    pub wav_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amplitudes: Option<Vec<u8>>,
+}
+
 /// 読み上げ結果の送出先。本番は `AppHandle`、テストは記録実装を使う。
 pub trait TtsSink: Send + Sync {
     fn audio(&self, wav_base64: String);
-    fn web_speech(&self, p: WebSpeechPayload);
+    fn audio_with_envelope(&self, payload: AudioPayload) -> Result<(), String> {
+        self.audio(payload.wav_base64);
+        Ok(())
+    }
+    fn web_speech(&self, p: WebSpeechPayload) -> Result<(), String>;
     fn cancel(&self);
     fn notice(&self, level: &'static str, message: String);
+    fn backend_notice(&self, backend: TtsBackendKind, code: &str, message: String) {
+        let _ = (backend, code);
+        self.notice("warn", message)
+    }
+    fn delivery_barrier(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
+    fn waiting(&self, _idle: bool) {}
+    fn assigned(&self, _id: Option<MascotId>) {}
     fn queue_state(&self, p: TtsQueueStatePayload);
 }
 
@@ -121,10 +154,18 @@ impl TtsSink for AppHandle {
         }
     }
 
-    fn web_speech(&self, p: WebSpeechPayload) {
-        if let Err(e) = self.emit("tts-speak", p) {
-            tracing::warn!("tts-speak emit 失敗: {e}");
-        }
+    fn audio_with_envelope(&self, payload: AudioPayload) -> Result<(), String> {
+        self.emit_to(
+            tauri::EventTarget::webview_window("main"),
+            "tts-audio",
+            payload,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn web_speech(&self, p: WebSpeechPayload) -> Result<(), String> {
+        self.emit_to(tauri::EventTarget::webview_window("main"), "tts-speak", p)
+            .map_err(|e| e.to_string())
     }
 
     fn cancel(&self) {
@@ -139,6 +180,13 @@ impl TtsSink for AppHandle {
         }
     }
 
+    fn backend_notice(&self, backend: TtsBackendKind, code: &str, message: String) {
+        let _ = self.emit_to(
+            tauri::EventTarget::webview_window("main"),
+            "tts-notice",
+            serde_json::json!({"backend":backend,"code":code,"level":"warn","message":message}),
+        );
+    }
     fn queue_state(&self, p: TtsQueueStatePayload) {
         emit_tts_queue_state(self, p);
     }
@@ -157,6 +205,7 @@ pub enum SpeechOutput {
     Audio {
         wav_base64: String,
         duration: Option<Duration>,
+        amplitudes: Option<Vec<u8>>,
     },
 }
 
@@ -180,10 +229,71 @@ pub trait TtsBackend {
     async fn available(&self) -> bool;
 }
 
+#[derive(Debug, PartialEq)]
+pub struct AssignedSpeech {
+    pub character: Option<MascotId>,
+    pub output: SpeechOutput,
+}
+
+pub fn select_mascot_speaker(
+    config: &MascotConfig,
+    previous: Option<MascotId>,
+    uniform_index: impl FnOnce(usize) -> usize,
+) -> Option<MascotId> {
+    let mut candidates = MascotId::ALL;
+    let mut count = 0;
+    for id in MascotId::ALL {
+        if config.characters[id].enabled {
+            candidates[count] = id;
+            count += 1;
+        }
+    }
+    if count > 1 && config.repeat_mode == MascotRepeatMode::AvoidConsecutive {
+        if let Some(i) = candidates[..count]
+            .iter()
+            .position(|&id| Some(id) == previous)
+        {
+            candidates.copy_within(i + 1..count, i);
+            count -= 1;
+        }
+    }
+    match count {
+        0 => None,
+        1 => Some(candidates[0]),
+        n => Some(
+            candidates[..n]
+                .get(uniform_index(n))
+                .copied()
+                .unwrap_or(candidates[0]),
+        ),
+    }
+}
+
+pub(crate) fn uniform_index(n: usize) -> usize {
+    // 不完全な末尾の区間を棄却する。
+    let limit = usize::MAX - usize::MAX % n;
+    loop {
+        let mut bytes = [0; std::mem::size_of::<usize>()];
+        if let Err(error) = getrandom::getrandom(&mut bytes) {
+            tracing::warn!(%error, "乱数取得失敗。最初の候補を選択します");
+            return 0;
+        }
+        let value = usize::from_ne_bytes(bytes);
+        if value < limit {
+            return value % n;
+        }
+    }
+}
+
 /// 設定に基づき読み上げを振り分けるディスパッチャ。
 ///
 /// `AppHandle` を持たず emit もしない。通知は `take_notices` で取り出す。
 pub struct TtsDispatcher {
+    previous: Option<MascotId>,
+    password: String,
+    now: Option<Instant>,
+    notice_metadata: Option<(TtsBackendKind, &'static str)>,
+    last_seika_notice: Option<Instant>,
     config: TtsConfig,
     dictionary: CompiledDictionary,
     bouyomi: bouyomi::BouyomiBackend,
@@ -199,6 +309,11 @@ impl TtsDispatcher {
         let voicevox = Self::build_voicevox(&config);
         let dictionary = CompiledDictionary::new(&config.options.dictionary);
         TtsDispatcher {
+            previous: None,
+            password: String::new(),
+            now: None,
+            notice_metadata: None,
+            last_seika_notice: None,
             dictionary,
             config,
             bouyomi,
@@ -234,18 +349,18 @@ impl TtsDispatcher {
             && a.bouyomi_port == b.bouyomi_port
             && a.bouyomi_speed == b.bouyomi_speed
             && a.bouyomi_tone == b.bouyomi_tone
-            && a.bouyomi_volume == b.bouyomi_volume
+            && a.bouyomi_packet_volume() == b.bouyomi_packet_volume()
             && a.bouyomi_voice == b.bouyomi_voice
     }
 
-    fn build_bouyomi(config: &TtsConfig) -> bouyomi::BouyomiBackend {
+    pub(crate) fn build_bouyomi(config: &TtsConfig) -> bouyomi::BouyomiBackend {
         let opt = &config.options;
         bouyomi::BouyomiBackend::new(
             opt.bouyomi_host.clone(),
             opt.bouyomi_port,
             opt.bouyomi_speed,
             opt.bouyomi_tone,
-            opt.bouyomi_volume,
+            opt.bouyomi_packet_volume(),
             opt.bouyomi_voice,
         )
     }
@@ -262,14 +377,84 @@ impl TtsDispatcher {
     /// 1メッセージを読み上げる。整形 → 優先バックエンド → 失敗時フォールバック。
     /// emit はせず、UI へ送るべき物を返す。
     pub async fn speak(&mut self, msg: &ChatMessage, ctx: SpeakContext) -> SpeechOutput {
-        if !should_speak(msg, &self.config.options) {
-            return SpeechOutput::Nothing;
-        }
-        let text = self.format_for_speech(msg);
-        if text.trim().is_empty() {
-            return SpeechOutput::Nothing;
-        }
+        self.speak_for_mascots(msg, ctx, &MascotConfig::default(), uniform_index)
+            .await
+            .output
+    }
 
+    pub async fn speak_for_mascots(
+        &mut self,
+        msg: &ChatMessage,
+        ctx: SpeakContext,
+        mascots: &MascotConfig,
+        uniform_index: impl FnOnce(usize) -> usize + Send,
+    ) -> AssignedSpeech {
+        let Some((character, text)) = self.prepare_job(msg, mascots, uniform_index) else {
+            return AssignedSpeech {
+                character: None,
+                output: SpeechOutput::Nothing,
+            };
+        };
+        let output = self.dispatch(msg, ctx, text, character, mascots, None, None).await;
+        AssignedSpeech { character, output }
+    }
+
+    fn prepare_job(
+        &mut self,
+        msg: &ChatMessage,
+        mascots: &MascotConfig,
+        uniform_index: impl FnOnce(usize) -> usize,
+    ) -> Option<(Option<MascotId>, String)> {
+        let opt = &self.config.options;
+        if !self.config.enabled
+            || self.config.backend == TtsBackendKind::None
+            || !should_speak(msg, opt)
+        {
+            return None;
+        }
+        if is_connection_test(msg) {
+            return Some((None, crate::format_tts_test(opt)));
+        }
+        let body = Self::prepare_body(opt, msg, &self.dictionary);
+        let mut text = Self::render(opt, msg, &body, false);
+        if text.trim().is_empty() {
+            return None;
+        }
+        let character = if is_manual_text(msg) || is_connection_test(msg) {
+            None
+        } else {
+            select_mascot_speaker(mascots, self.previous, uniform_index)
+        };
+        if let Some(id) = character {
+            self.previous = Some(id);
+        }
+        // 全員継承の旧設定では全員 OFF 時も従来の語尾変換を維持する。
+        let legacy_unassigned = character.is_none()
+            && MascotId::ALL.into_iter().all(|id| mascots.characters[id].tts_backend.is_none());
+        if opt.zundamon_style && (character == Some(MascotId::Zundamon) || legacy_unassigned) {
+            text = Self::render(opt, msg, &body, true);
+        }
+        Some((character, text))
+    }
+
+    fn route(&self, character: Option<MascotId>, mascots: &MascotConfig) -> TtsBackendKind {
+        let parent = self.config.backend;
+        if !self.config.enabled || parent == TtsBackendKind::None {
+            return TtsBackendKind::None;
+        }
+        character.map_or(parent, |id| parent.slot(id, mascots))
+    }
+
+    async fn dispatch(
+        &mut self,
+        msg: &ChatMessage,
+        ctx: SpeakContext,
+        text: String,
+        character: Option<MascotId>,
+        mascots: &MascotConfig,
+        target: Option<queue::TestTarget>,
+        recovery: Option<&mut seika_launcher::Recovery>,
+    ) -> SpeechOutput {
         // TOCTOU と二重往復を避けるため、speak パスでは available() プローブを
         // 行わず直接合成を試み、Err なら Web Speech へフォールバックする。
         let listener_voice = msg
@@ -278,7 +463,36 @@ impl TtsDispatcher {
             .and_then(|info| info.tts_voice.as_ref());
         let voice = effective_voice(msg.route.channel_tts_voice.as_ref(), listener_voice);
         let voice = voice.as_ref();
-        match self.config.backend {
+        match target.map_or_else(|| self.route(character, mascots), |t| t.backend) {
+            TtsBackendKind::AssistantSeika => {
+                let opt = &self.config.options;
+                let cid = voice
+                    .and_then(|v| v.assistant_seika_cid)
+                    .or_else(|| character.and_then(|id| mascots.characters[id].assistant_seika_cid))
+                    .or(opt.assistant_seika_cid);
+                let result = match recovery {
+                    Some(job) => job.synthesize(opt, &self.password, cid, &text).await,
+                    None => seika::synthesize(opt, &self.password, cid, &text).await
+                        .map_err(|code| (code, String::new())),
+                };
+                match result {
+                    Ok(output) => output,
+                    Err(_) if target.is_some() => SpeechOutput::Nothing,
+                    Err((code, hint)) => {
+                        self.push_backend_notice(
+                            TtsBackendKind::AssistantSeika,
+                            format!(
+                                "AssistantSeika で読み上げできません。{}。{hint}Web Speech に切り替えました",
+                                seika::message(code)
+                            ),
+                        );
+                        if !self.notices.is_empty() {
+                            self.notice_metadata = Some((TtsBackendKind::AssistantSeika, code))
+                        }
+                        self.webspeech(&text, listener_voice)
+                    }
+                }
+            }
             TtsBackendKind::None => SpeechOutput::Nothing,
             TtsBackendKind::WebSpeech => self.webspeech(&text, voice),
             TtsBackendKind::Bouyomi => {
@@ -288,6 +502,7 @@ impl TtsDispatcher {
                     .await
                 {
                     Ok(()) => SpeechOutput::Sent,
+                    Err(_) if target.is_some() => SpeechOutput::Nothing,
                     Err(e) => {
                         tracing::warn!("bouyomi 読み上げ失敗→Web Speech へ: {e}");
                         self.push_backend_notice(
@@ -305,22 +520,36 @@ impl TtsDispatcher {
                 let opt = &self.config.options;
                 let factor =
                     params::auto_speed_factor(&opt.auto_speed, ctx.pending, text.chars().count());
-                let resolved =
-                    params::resolve_voice_params(&opt.voicevox_params, voice, &opt.auto_speed, factor);
+                let resolved = params::resolve_voice_params(
+                    &opt.voicevox_params,
+                    voice,
+                    &opt.auto_speed,
+                    factor,
+                );
                 match self
                     .voicevox
                     .synthesize(
                         &text,
                         opt.voicevox_speaker,
-                        voice.and_then(|v| v.voicevox_speaker),
+                        voice.and_then(|v| v.voicevox_speaker).or_else(|| {
+                            character
+                                .filter(|_| opt.voicevox_engine == VoicevoxEngineKind::Voicevox)
+                                .and_then(|id| {
+                                    mascots.characters[id]
+                                        .voicevox_speaker_id
+                                        .or_else(|| crate::mascot::voicevox_profile_speaker_id(id))
+                                })
+                        }),
                         &resolved,
                     )
                     .await
                 {
                     Ok(wav) => SpeechOutput::Audio {
                         duration: wav::wav_duration(&wav),
+                        amplitudes: wav::wav_amplitudes(&wav),
                         wav_base64: voicevox::base64_encode::encode(&wav),
                     },
+                    Err(_) if target.is_some() => SpeechOutput::Nothing,
                     Err(e) => {
                         tracing::warn!("voicevox 読み上げ失敗→Web Speech へ: {e}");
                         self.push_backend_notice(
@@ -338,8 +567,9 @@ impl TtsDispatcher {
     }
 
     fn push_backend_notice(&mut self, backend: TtsBackendKind, message: String) {
-        let now = Instant::now();
+        let now = self.now.unwrap_or_else(Instant::now);
         let last_notice = match backend {
+            TtsBackendKind::AssistantSeika => &mut self.last_seika_notice,
             TtsBackendKind::Bouyomi => &mut self.last_bouyomi_notice,
             TtsBackendKind::Voicevox => &mut self.last_voicevox_notice,
             TtsBackendKind::None | TtsBackendKind::WebSpeech => return,
@@ -348,6 +578,7 @@ impl TtsDispatcher {
             return;
         }
         *last_notice = Some(now);
+        self.notice_metadata = Some((backend, "unavailable"));
         self.notices.push(TtsNoticePayload {
             level: "warn",
             message,
@@ -359,17 +590,20 @@ impl TtsDispatcher {
         SpeechOutput::WebSpeech(WebSpeechPayload::new(text, &self.config.options, voice))
     }
 
-    /// メッセージを読み上げ用テキストへ整形する。
-    fn format_for_speech(&self, msg: &ChatMessage) -> String {
-        Self::format_with_dictionary(&self.config.options, msg, &self.dictionary)
-    }
-
-    #[cfg(test)]
-    fn format_for_speech_with_options(opt: &TtsOptions, msg: &ChatMessage) -> String {
+    pub(crate) fn format_for_speech_with_options(opt: &TtsOptions, msg: &ChatMessage) -> String {
         Self::format_with_dictionary(opt, msg, &CompiledDictionary::new(&opt.dictionary))
     }
 
     fn format_with_dictionary(
+        opt: &TtsOptions,
+        msg: &ChatMessage,
+        dictionary: &CompiledDictionary,
+    ) -> String {
+        let body = Self::prepare_body(opt, msg, dictionary);
+        Self::render(opt, msg, &body, opt.zundamon_style)
+    }
+
+    fn prepare_body(
         opt: &TtsOptions,
         msg: &ChatMessage,
         dictionary: &CompiledDictionary,
@@ -392,11 +626,20 @@ impl TtsDispatcher {
             body = omit_urls(&body);
         }
 
-        body = dictionary.apply(body, opt.max_length);
+        dictionary.apply(body, opt.max_length)
+    }
 
-        // 手動 / 抽選 / ウェルカムはテンプレートを通さず `{text}` 固定。
-        let mut text = if is_manual_text(msg) {
+    fn render(opt: &TtsOptions, msg: &ChatMessage, body: &str, style: bool) -> String {
+        let manual = is_manual_text(msg);
+        let converted;
+        let body = if style && !manual {
+            converted = zundamon::convert(body);
+            converted.as_str()
+        } else {
             body
+        };
+        let mut text = if manual || is_connection_test(msg) {
+            body.to_owned()
         } else {
             // 名前には辞書を適用せず、プレースホルダは一度だけ展開する。
             let name = if opt.read_name {
@@ -409,7 +652,7 @@ impl TtsDispatcher {
                 template::select_template(&opt.templates, msg.kind),
                 &template::TemplateVars {
                     name: &name,
-                    text: &body,
+                    text: body,
                     paid_text,
                 },
             )
@@ -435,7 +678,18 @@ impl TtsDispatcher {
 
 /// `tts_speak_text` 経由の手動・抽選・ウェルカム読み上げか。
 fn is_manual_text(msg: &ChatMessage) -> bool {
-    msg.kind == MessageKind::System && msg.id.starts_with("tts-text-")
+    is_internal_system(msg) && msg.id.starts_with("tts-text-")
+}
+
+fn is_internal_system(msg: &ChatMessage) -> bool {
+    msg.kind == MessageKind::System
+        && msg.platform == crate::model::Platform::Youtube
+        && msg.channel == "system"
+        && !msg.native_id
+}
+
+fn is_connection_test(msg: &ChatMessage) -> bool {
+    is_internal_system(msg) && msg.id == TTS_TEST_MESSAGE_ID
 }
 
 /// 辞書のコンパイルは生成時と辞書更新時のみ。不正なパターンも再試行しない。
@@ -448,22 +702,33 @@ enum CompiledReplacement {
 
 impl CompiledDictionary {
     fn new(entries: &[TtsDictEntry]) -> Self {
-        Self(entries.iter().filter_map(|entry| {
-            if entry.from.is_empty() {
-                return None;
-            }
-            if entry.regex {
-                match crate::tts_dictionary::compile_regex(&entry.from) {
-                    Ok(pattern) => Some(CompiledReplacement::Pattern { pattern, to: entry.to.clone() }),
-                    Err(_) => {
-                        tracing::warn!("TTS 辞書の不正な正規表現を無視");
-                        None
+        Self(
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    if entry.from.is_empty() {
+                        return None;
                     }
-                }
-            } else {
-                Some(CompiledReplacement::Literal { from: entry.from.clone(), to: entry.to.clone() })
-            }
-        }).collect())
+                    if entry.regex {
+                        match crate::tts_dictionary::compile_regex(&entry.from) {
+                            Ok(pattern) => Some(CompiledReplacement::Pattern {
+                                pattern,
+                                to: entry.to.clone(),
+                            }),
+                            Err(_) => {
+                                tracing::warn!("TTS 辞書の不正な正規表現を無視");
+                                None
+                            }
+                        }
+                    } else {
+                        Some(CompiledReplacement::Literal {
+                            from: entry.from.clone(),
+                            to: entry.to.clone(),
+                        })
+                    }
+                })
+                .collect(),
+        )
     }
 
     fn apply(&self, mut body: String, max_length: usize) -> String {
@@ -489,7 +754,10 @@ impl CompiledDictionary {
 
 /// 発信元の枠の上書き。発信元が無い・枠が消えていれば None。
 pub fn origin_overrides<'a>(cfg: &'a AppConfig, msg: &ChatMessage) -> Option<&'a ChannelOverrides> {
-    msg.route.origin_key.as_deref().and_then(|key| cfg.channel_overrides(key))
+    msg.route
+        .origin_key
+        .as_deref()
+        .and_then(|key| cfg.channel_overrides(key))
 }
 
 /// 発信元の枠が読み上げを無効にしている場合だけ false を返す。
@@ -512,6 +780,9 @@ pub fn effective_voice(
     listener: Option<&TtsVoiceOverride>,
 ) -> Option<TtsVoiceOverride> {
     let voice = TtsVoiceOverride {
+        assistant_seika_cid: listener
+            .and_then(|v| v.assistant_seika_cid)
+            .or_else(|| channel.and_then(|v| v.assistant_seika_cid)),
         voicevox_speaker: listener
             .and_then(|voice| voice.voicevox_speaker)
             .or_else(|| channel.and_then(|voice| voice.voicevox_speaker)),
@@ -530,16 +801,12 @@ pub fn effective_voice(
 
 /// コメントの読み上げ可否。手動テキストはユーザーミュートだけを尊重する。
 pub fn should_speak(msg: &ChatMessage, opt: &TtsOptions) -> bool {
-    if msg
-        .listener
-        .as_ref()
-        .is_some_and(|listener| listener.tts_muted)
-    {
+    if !crate::listeners::allows_tts(msg) {
         return false;
     }
     // tts_speak_text 経由の手動・抽選・ウェルカムはコメント用フィルタの対象外。
     // 明示的なユーザーミュートだけは上で尊重する。
-    if is_manual_text(msg) {
+    if is_manual_text(msg) || is_connection_test(msg) {
         return true;
     }
     let enabled = match msg.kind {
@@ -758,6 +1025,126 @@ mod tests {
         assert_eq!(text, "読み上げ辞書 リンク trailing");
     }
     #[test]
+    fn zundamon_applies_to_the_processed_body_before_template_and_truncation() {
+        let mut options = TtsOptions {
+            zundamon_style: true,
+            dictionary: vec![TtsDictEntry {
+                regex: false,
+                from: "URL省略 猫".into(),
+                to: "猫です".into(),
+            }],
+            ..TtsOptions::default()
+        };
+        options.templates.all = "{name}。{paidText}。{text}。固定文です。".into();
+        let mut msg = message("名前です", "https://example.com 猫");
+        msg.kind = MessageKind::SuperChat;
+        msg.amount = Some(crate::model::Amount {
+            value: 500.0,
+            currency: "JPY".into(),
+            raw_text: "500円です".into(),
+        });
+        msg.fragments.push(Fragment::Emote {
+            id: "1".into(),
+            name: "エモート".into(),
+            url: String::new(),
+        });
+
+        assert_eq!(
+            TtsDispatcher::format_for_speech_with_options(&options, &msg),
+            "名前です。500円です。猫なのだ。固定文です。"
+        );
+        options.max_length = "名前です。500円です。猫なの".chars().count();
+        assert_eq!(
+            TtsDispatcher::format_for_speech_with_options(&options, &msg),
+            "名前です。500円です。猫なの"
+        );
+    }
+
+    #[test]
+    fn zundamon_skips_manual_text() {
+        let options = TtsOptions {
+            zundamon_style: true,
+            ..TtsOptions::default()
+        };
+        let mut msg = message("名前", "猫です");
+        msg.channel = "system".into();
+        msg.id = "tts-text-1".into();
+        msg.kind = MessageKind::System;
+
+        assert_eq!(
+            TtsDispatcher::format_for_speech_with_options(&options, &msg),
+            "猫です"
+        );
+    }
+
+    #[test]
+    fn connection_test_formats_the_fixed_text_with_saved_options() {
+        let mut options = TtsOptions::default();
+        options.templates.system = Some(String::new());
+        assert_eq!(crate::format_tts_test(&options), "読み上げテストです");
+        options.zundamon_style = true;
+        assert_eq!(crate::format_tts_test(&options), "読み上げテストなのだ");
+        options.dictionary.push(TtsDictEntry {
+            regex: false,
+            from: "読み上げテスト".into(),
+            to: "疎通確認".into(),
+        });
+        assert_eq!(crate::format_tts_test(&options), "疎通確認なのだ");
+    }
+
+    #[test]
+    fn webspeech_master_volume_scales_the_legacy_base_once() {
+        let mut opt = TtsOptions {
+            web_speech_volume: 0.6,
+            ..Default::default()
+        };
+        for (master, expected) in [
+            (None, 0.6),
+            (Some(0.5), 0.3),
+            (Some(0.0), 0.0),
+            (Some(1.0), 0.6),
+        ] {
+            opt.master_volume = master;
+            assert_eq!(WebSpeechPayload::new("test", &opt, None).volume, expected);
+        }
+        opt.web_speech_volume = 0.0;
+        assert_eq!(WebSpeechPayload::new("test", &opt, None).volume, 0.0);
+    }
+
+    #[tokio::test]
+    async fn bouyomi_talk_uses_effective_volume_after_config_changes() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = TtsConfig::default();
+        cfg.options.bouyomi_host = "127.0.0.1".into();
+        cfg.options.bouyomi_port = listener.local_addr().unwrap().port();
+        let mut dispatcher = TtsDispatcher::new(cfg.clone());
+        for (base, master, expected) in [
+            (-1, None, -1),
+            (-1, Some(0.5), 50),
+            (-1, Some(0.0), 0),
+            (-1, Some(1.0), 100),
+            (80, Some(0.5), 40),
+            (80, Some(0.0), 0),
+            (80, Some(1.0), 80),
+            (81, Some(0.5), 41),
+        ] {
+            cfg.options.bouyomi_volume = base;
+            cfg.options.master_volume = master;
+            dispatcher.update_config(cfg.clone());
+            dispatcher.bouyomi.speak("test".into()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = [0; 8];
+            socket.read_exact(&mut header).await.unwrap();
+            assert_eq!(i16::from_le_bytes([header[6], header[7]]), expected);
+        }
+        let mut other = cfg.clone();
+        other.options.bouyomi_volume = 41;
+        other.options.master_volume = None;
+        assert!(TtsDispatcher::same_bouyomi_config(&cfg, &other));
+    }
+
+    #[test]
     fn listener_voice_selects_webspeech_fields_independently_including_fallback() {
         let opt = TtsOptions {
             web_speech_voice: "global".into(),
@@ -955,6 +1342,7 @@ mod tests {
     fn tts_manual_bypass_does_not_disable_individual_system_filters() {
         let mut manual = message("", "!welcome");
         manual.author.id.clear();
+        manual.channel = "system".into();
         manual.id = "tts-text-123".into();
         manual.kind = MessageKind::System;
         let mut notice = manual.clone();
@@ -1025,11 +1413,20 @@ mod tests {
     #[test]
     fn tts_dictionary_caps_large_max_length_at_10000_chars() {
         let entries = vec![
-            TtsDictEntry { from: "🍣".into(), to: "🍣🍣".into(), regex: false };
+            TtsDictEntry {
+                from: "🍣".into(),
+                to: "🍣🍣".into(),
+                regex: false
+            };
             14
         ];
         let cache = CompiledDictionary::new(&entries);
-        for (max_length, expected) in [(2499, 9996), (2500, 10_000), (2501, 10_000), (usize::MAX, 10_000)] {
+        for (max_length, expected) in [
+            (2499, 9996),
+            (2500, 10_000),
+            (2501, 10_000),
+            (usize::MAX, 10_000),
+        ] {
             assert_eq!(cache.apply("🍣".into(), max_length), "🍣".repeat(expected));
         }
     }
@@ -1221,6 +1618,7 @@ mod tests {
     #[test]
     fn manual_text_ignores_templates() {
         let mut msg = message("名前", "手動テキスト");
+        msg.channel = "system".into();
         msg.id = "tts-text-1".into();
         msg.kind = MessageKind::System;
         let mut opt = TtsOptions::default();
@@ -1232,7 +1630,10 @@ mod tests {
         );
         // 手動以外の System はテンプレートを通す。
         msg.id = "system-notice".into();
-        assert_eq!(TtsDispatcher::format_for_speech_with_options(&opt, &msg), "");
+        assert_eq!(
+            TtsDispatcher::format_for_speech_with_options(&opt, &msg),
+            ""
+        );
         opt.templates.system = None;
         assert_eq!(
             TtsDispatcher::format_for_speech_with_options(&opt, &msg),
@@ -1251,12 +1652,15 @@ mod tests {
         };
         config.options.voicevox_url = format!("http://127.0.0.1:{port}");
         config.options.web_speech_voice = "global".into();
+        config.options.web_speech_volume = 0.6;
+        config.options.master_volume = Some(0.5);
         let mut dispatcher = TtsDispatcher::new(config);
         let msg = message("太郎", "こんにちは");
         match dispatcher.speak(&msg, SpeakContext::default()).await {
             SpeechOutput::WebSpeech(p) => {
                 assert_eq!(p.text, "太郎 こんにちは");
                 assert_eq!(p.voice, "global");
+                assert_eq!(p.volume, 0.3);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1386,7 +1790,10 @@ mod tests {
             bouyomi_voice: Some(3),
             ..Default::default()
         };
-        assert_eq!(effective_voice(Some(&channel), None).unwrap().bouyomi_voice, Some(3));
+        assert_eq!(
+            effective_voice(Some(&channel), None).unwrap().bouyomi_voice,
+            Some(3)
+        );
         msg.route.channel_tts_voice = Some(channel);
 
         assert!(matches!(
@@ -1395,6 +1802,42 @@ mod tests {
         ));
         let packet = server.join().unwrap();
         assert_eq!(i16::from_le_bytes([packet[8], packet[9]]), 3);
+    }
+
+    #[tokio::test]
+    async fn mascot_voicevox_speaker_override_and_profile_reach_fake_engine() {
+        let fake = voicevox::test_support::spawn_fake_engine().await;
+        let mut config = TtsConfig {
+            backend: TtsBackendKind::Voicevox,
+            ..TtsConfig::default()
+        };
+        config.options.voicevox_url = fake.url.clone();
+        let msg = message("太郎", "こんにちは");
+        let mut dispatcher = TtsDispatcher::new(config.clone());
+        let mut mascots = MascotConfig::default();
+        mascots.characters[MascotId::Tsumugi].enabled = true;
+        for speaker_id in [Some(0), None] {
+            mascots.characters[MascotId::Tsumugi].voicevox_speaker_id = speaker_id;
+            let speech = dispatcher
+                .speak_for_mascots(&msg, SpeakContext::default(), &mascots, |_| 0)
+                .await;
+            assert_eq!(speech.character, Some(MascotId::Tsumugi));
+            assert!(matches!(speech.output, SpeechOutput::Audio { .. }));
+        }
+
+        mascots.characters[MascotId::Tsumugi].voicevox_speaker_id = Some(0);
+        config.options.voicevox_engine = VoicevoxEngineKind::AivisSpeech;
+        dispatcher.update_config(config);
+        let speech = dispatcher
+            .speak_for_mascots(&msg, SpeakContext::default(), &mascots, |_| 0)
+            .await;
+        assert!(matches!(speech.output, SpeechOutput::Audio { .. }));
+
+        let requests = fake.state.lock().unwrap();
+        for (index, expected) in ["0", "8", "1"].into_iter().enumerate() {
+            assert_eq!(requests.queries[index].1, expected);
+            assert_eq!(requests.syntheses[index].0, expected);
+        }
     }
 
     #[tokio::test]

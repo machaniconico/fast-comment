@@ -8,8 +8,8 @@ use serde::Serialize;
 use super::error::{XPostError, XPostErrorCode};
 use super::ledger::{Ledger, LedgerEntry, LedgerState};
 use super::template::{render, weighted_len};
-use crate::config::{ChannelConfig, ChannelPlatform, XPostConfig};
-use crate::model::{LiveEvent, LiveStream, Platform};
+use crate::config::{ChannelConfig, ChannelPlatform, XPostConfig, YoutubePostOrientation};
+use crate::model::{LiveEvent, LiveStream, Platform, StreamOrientation};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const APPROVAL_MS: u64 = 10 * 60 * 1000;
@@ -94,12 +94,13 @@ struct Pending {
 struct Attempt {
     streams: Vec<LiveStream>,
     text: String,
+    template: String,
 }
 
 /// What an explicit retry re-runs.
 #[derive(Debug, Clone)]
 enum Retry {
-    /// Resend the already-rendered text.
+    /// Resend the rendered text if its streams and template still apply.
     Send(Attempt),
     /// Rendering failed (template/duplicate); render again with current settings.
     Render(Vec<LiveStream>),
@@ -227,20 +228,28 @@ impl Coordinator {
             }
             Input::UserRetry => {
                 if self.in_flight.is_none() && self.settings.x_post.enabled && self.can_dispatch() {
-                    match self.retry.take() {
-                        Some(Retry::Send(mut attempt)) => {
-                            attempt.streams.retain(|s| eligible(&self.settings, s));
-                            if !attempt.streams.is_empty() {
-                                self.dispatch(attempt, now_ms, &mut actions);
+                    if let Some(mut retry) = self.retry.take() {
+                        let streams = match &mut retry {
+                            Retry::Send(attempt) => &mut attempt.streams,
+                            Retry::Render(streams) => streams,
+                        };
+                        let count = streams.len();
+                        streams.retain(|s| eligible(&self.settings, s));
+                        if streams.is_empty() {
+                            self.publish(self.status.clone(), &mut actions);
+                        } else {
+                            match retry {
+                                Retry::Send(attempt)
+                                    if attempt.streams.len() == count
+                                        && attempt.template == self.settings.x_post.template =>
+                                {
+                                    self.dispatch(attempt, now_ms, &mut actions);
+                                }
+                                Retry::Send(Attempt { streams, .. }) | Retry::Render(streams) => {
+                                    self.render_and_dispatch(streams, now_ms, &mut actions);
+                                }
                             }
                         }
-                        Some(Retry::Render(mut streams)) => {
-                            streams.retain(|s| eligible(&self.settings, s));
-                            if !streams.is_empty() {
-                                self.render_and_dispatch(streams, now_ms, &mut actions);
-                            }
-                        }
-                        None => {}
                     }
                 }
             }
@@ -415,6 +424,8 @@ impl Coordinator {
         if attempts.iter().any(|e| {
             (self.settings.x_post.combine || e.platform == stream.platform)
                 && now.saturating_sub(e.at_ms) < cooldown
+                && !(self.settings.x_post.youtube_orientation == YoutubePostOrientation::Both
+                    && simulcast_pair(stream, e, now))
         }) {
             return Some("cooldown");
         }
@@ -526,9 +537,22 @@ impl Coordinator {
 
     /// Render the text (with the one-time duplicate suffix) and dispatch it;
     /// on failure record it and keep the streams for an explicit retry.
-    fn render_and_dispatch(&mut self, streams: Vec<LiveStream>, now: u64, actions: &mut Vec<Action>) {
+    fn render_and_dispatch(
+        &mut self,
+        streams: Vec<LiveStream>,
+        now: u64,
+        actions: &mut Vec<Action>,
+    ) {
         match self.render_text(&streams, now) {
-            Ok(text) => self.dispatch(Attempt { streams, text }, now, actions),
+            Ok(text) => self.dispatch(
+                Attempt {
+                    streams,
+                    text,
+                    template: self.settings.x_post.template.clone(),
+                },
+                now,
+                actions,
+            ),
             Err(error) => {
                 let reason = error_reason(error.code);
                 self.record(&streams, LedgerState::Failed, now, None, Some(reason), None);
@@ -612,6 +636,9 @@ impl Coordinator {
                     platform: stream.platform,
                     stream_id: stream.stream_id.clone(),
                     channel: stream.channel_identifier.clone(),
+                    orientation: (stream.platform == Platform::Youtube)
+                        .then_some(stream.orientation),
+                    started_at_ms: stream.started_at_ms,
                     state,
                     at_ms: now,
                     tweet_id: tweet_id.map(str::to_owned),
@@ -639,9 +666,36 @@ fn stream_key(stream: &LiveStream) -> String {
     format!("{platform}:{}", stream.stream_id)
 }
 
+// Compare start times so approval and dispatch delays do not split a pair.
+// Old ledger entries without orientation retain the original cooldown.
+fn simulcast_pair(stream: &LiveStream, previous: &LedgerEntry, now: u64) -> bool {
+    const WINDOW_MS: u64 = 5 * 60_000;
+    use StreamOrientation::{Horizontal, Unknown, Vertical};
+    stream.platform == Platform::Youtube
+        && previous.platform == Platform::Youtube
+        && previous.channel == stream.channel_identifier
+        && previous.stream_id != stream.stream_id
+        && matches!(
+            (stream.orientation, previous.orientation),
+            (Horizontal | Unknown, Some(Vertical)) | (Vertical, Some(Horizontal | Unknown))
+        )
+        && match (stream.started_at_ms, previous.started_at_ms) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= WINDOW_MS,
+            _ => now.abs_diff(previous.at_ms) <= WINDOW_MS,
+        }
+}
+
 fn eligible(settings: &AutopostSettings, stream: &LiveStream) -> bool {
     if !settings.x_post.enabled || stream.stream_id.trim().is_empty() {
         return false;
+    }
+    if stream.platform == Platform::Youtube {
+        let vertical = stream.orientation == StreamOrientation::Vertical;
+        match settings.x_post.youtube_orientation {
+            YoutubePostOrientation::Horizontal if vertical => return false,
+            YoutubePostOrientation::Vertical if !vertical => return false,
+            _ => {}
+        }
     }
     settings.channels.iter().any(|row| {
         let platform = match row.platform {
@@ -763,6 +817,7 @@ mod tests {
 
     fn stream(platform: Platform, id: &str) -> LiveStream {
         LiveStream {
+            orientation: Default::default(),
             platform,
             channel_identifier: match platform {
                 Platform::Youtube => "@mine",
@@ -840,6 +895,8 @@ mod tests {
                 platform: s.platform,
                 stream_id: s.stream_id.clone(),
                 channel: s.channel_identifier.clone(),
+                orientation: (s.platform == Platform::Youtube).then_some(s.orientation),
+                started_at_ms: s.started_at_ms,
                 state,
                 at_ms: now,
                 text: text.map(str::to_owned),
@@ -847,6 +904,89 @@ mod tests {
                 reason: (state == LedgerState::Skipped).then(|| "stale".into()),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn youtube_simulcast_filters_before_recording_and_respects_limits() {
+        use YoutubePostOrientation::{Both, Horizontal, Vertical};
+        let mut h = stream(Platform::Youtube, "h");
+        h.orientation = StreamOrientation::Horizontal;
+        let mut v = stream(Platform::Youtube, "v");
+        v.orientation = StreamOrientation::Vertical;
+        v.started_at_ms = Some(NOW + 120_000);
+        for (mode, horizontal, vertical) in [(Horizontal, 1, 0), (Vertical, 0, 1), (Both, 1, 1)] {
+            let mut cfg = settings("intent");
+            cfg.x_post.combine = false;
+            cfg.x_post.delay_secs = 0;
+            cfg.x_post.youtube_orientation = mode;
+            assert_eq!(
+                eligible(&cfg, &stream(Platform::Youtube, "unknown")),
+                horizontal == 1
+            );
+            let mut c = Coordinator::new(Ledger::default(), cfg.clone());
+            assert_eq!(external(&started(&mut c, h.clone(), NOW)), horizontal);
+            assert_eq!(
+                external(&started(&mut c, v.clone(), NOW + 120_000)),
+                vertical
+            );
+            assert_eq!(external(&started(&mut c, v.clone(), NOW + 121_000)), 0);
+            assert_eq!(c.ledger().entries().len(), horizontal + vertical);
+            if mode == Both {
+                cfg.x_post.daily_limit = 1;
+                let mut c = Coordinator::new(Ledger::default(), cfg);
+                assert_eq!(external(&started(&mut c, v.clone(), NOW + 120_000)), 1);
+                assert_eq!(external(&started(&mut c, h.clone(), NOW + 121_000)), 0);
+                assert_eq!(c.status().reason.as_deref(), Some("dailyLimit"));
+            }
+        }
+    }
+
+    #[test]
+    fn youtube_cooldown_exception_is_limited_to_the_same_channel_and_window() {
+        let mut ledger = Ledger::default();
+        let mut h = stream(Platform::Youtube, "h");
+        h.orientation = StreamOrientation::Horizontal;
+        seed(&mut ledger, &h, LedgerState::Opened, NOW, None);
+        let previous = &ledger.entries()[0];
+        let mut v = stream(Platform::Youtube, "v");
+        v.orientation = StreamOrientation::Vertical;
+        assert!(simulcast_pair(&v, previous, NOW));
+        v.channel_identifier = "@other".into();
+        assert!(!simulcast_pair(&v, previous, NOW));
+        v.channel_identifier = h.channel_identifier;
+        v.started_at_ms = Some(NOW + 301_000);
+        assert!(!simulcast_pair(&v, previous, NOW + 301_000));
+    }
+
+    #[test]
+    fn youtube_pair_rechecks_cooldown_in_queue_and_combines_when_requested() {
+        for combine in [true, false] {
+            let mut cfg = settings("intent");
+            cfg.x_post.combine = combine;
+            cfg.x_post.youtube_orientation = YoutubePostOrientation::Both;
+            let mut c = Coordinator::new(Ledger::default(), cfg);
+            for (id, orientation) in [
+                ("v", StreamOrientation::Vertical),
+                ("h", StreamOrientation::Horizontal),
+            ] {
+                let mut s = stream(Platform::Youtube, id);
+                s.orientation = orientation;
+                started(&mut c, s, NOW);
+            }
+            assert_eq!(external(&c.handle(Input::Tick, NOW + 60_000)), 1);
+            assert_eq!(
+                external(&c.handle(Input::Tick, NOW + 61_000)),
+                usize::from(!combine)
+            );
+            assert_eq!(c.ledger().entries().len(), 2);
+            assert!(c
+                .ledger()
+                .entries()
+                .iter()
+                .all(|e| e.state == LedgerState::Opened));
+            started(&mut c, stream(Platform::Youtube, "other"), NOW + 62_000);
+            assert_eq!(c.status().reason.as_deref(), Some("cooldown"));
+        }
     }
 
     #[test]
@@ -1184,6 +1324,83 @@ mod tests {
         assert!(c.ledger().get("twitch:2").is_some());
         c.handle(Input::Settings(settings("intent")), NOW + 61_000);
         assert_eq!(external(&c.handle(Input::Tick, NOW + 62_000)), 0);
+    }
+
+    #[test]
+    fn retry_of_combined_youtube_post_uses_saved_orientation() {
+        let mut horizontal = stream(Platform::Youtube, "horizontal");
+        horizontal.orientation = StreamOrientation::Horizontal;
+        let mut vertical = stream(Platform::Youtube, "vertical");
+        vertical.orientation = StreamOrientation::Vertical;
+
+        for mode in ["api", "intent"] {
+            let mut config = settings(mode);
+            config.x_post.youtube_orientation = YoutubePostOrientation::Both;
+            let mut c = Coordinator::new(Ledger::default(), config.clone());
+            started(&mut c, horizontal.clone(), NOW);
+            started(&mut c, vertical.clone(), NOW + 1);
+
+            let fire = NOW + 60_000;
+            let actions = c.handle(Input::Tick, fire);
+            assert_eq!(external(&actions), 1);
+            let original = c.status().text.as_deref().unwrap();
+            assert!(original.contains(&horizontal.url));
+            assert!(original.contains(&vertical.url));
+            let failure = if mode == "api" {
+                Input::PostFinished(Err(XPostError::new(XPostErrorCode::Other)))
+            } else {
+                Input::IntentOpenFailed
+            };
+            c.handle(failure, fire + 1);
+            assert!(c.status().can_retry);
+
+            config.x_post.youtube_orientation = YoutubePostOrientation::Horizontal;
+            c.handle(Input::Settings(config), fire + 2);
+            let actions = c.handle(Input::UserRetry, fire + 3);
+            assert_order(&actions);
+            assert_eq!(external(&actions), 1);
+            let text = actions
+                .iter()
+                .find_map(|action| match (mode, action) {
+                    ("api", Action::Post { text }) => Some(text),
+                    ("intent", Action::OpenIntent { url, text }) => {
+                        let url = reqwest::Url::parse(url).unwrap();
+                        assert_eq!(
+                            url.query_pairs().collect::<Vec<_>>(),
+                            vec![("text".into(), text.as_str().into())]
+                        );
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(text.contains(&horizontal.url));
+            assert!(!text.contains(&vertical.url));
+            assert_eq!(
+                c.ledger().get("youtube:vertical").unwrap().state,
+                LedgerState::Failed
+            );
+        }
+    }
+
+    #[test]
+    fn retry_is_consumed_when_no_streams_match_saved_orientation() {
+        let mut config = settings("intent");
+        config.x_post.delay_secs = 0;
+        config.x_post.youtube_orientation = YoutubePostOrientation::Both;
+        let mut c = Coordinator::new(Ledger::default(), config.clone());
+        let mut vertical = stream(Platform::Youtube, "vertical");
+        vertical.orientation = StreamOrientation::Vertical;
+        assert_eq!(external(&started(&mut c, vertical, NOW)), 1);
+        c.handle(Input::IntentOpenFailed, NOW + 1);
+        assert!(c.status().can_retry);
+
+        config.x_post.youtube_orientation = YoutubePostOrientation::Horizontal;
+        c.handle(Input::Settings(config), NOW + 2);
+        let actions = c.handle(Input::UserRetry, NOW + 3);
+        assert_eq!(external(&actions), 0);
+        assert!(!actions.contains(&Action::PersistLedger));
+        assert!(!c.status().can_retry);
     }
 
     #[test]

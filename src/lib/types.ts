@@ -62,6 +62,7 @@ export interface NameHistory {
 
 /** Mirror of Rust `TtsVoiceOverride` (listeners.rs). rate 0.5..2.0, pitch 0.0..2.0. */
 export interface TtsVoiceOverride {
+  assistantSeikaCid?: number | null;
   voicevoxSpeaker?: number | null;
   bouyomiVoice?: number | null;
   webSpeechVoice?: string | null;

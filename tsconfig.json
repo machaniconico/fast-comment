@@ -9,6 +9,8 @@
     "checkJs": true,
     "isolatedModules": true,
     "strict": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "skipLibCheck": true,
     "sourceMap": true,
     "esModuleInterop": true,

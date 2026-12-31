@@ -16,10 +16,10 @@
 
   interface Props {
     value: SoundEffectsConfig;
-    onVolume: (volume: number) => void;
+
   }
 
-  let { value = $bindable(), onVolume }: Props = $props();
+  let { value = $bindable() }: Props = $props();
 
   let custom: CustomSound[] = $state([]);
   let msg = $state('');
@@ -109,7 +109,7 @@
       max="1"
       step="0.05"
       bind:value={value.volume}
-      oninput={() => onVolume(value.volume)}
+
     />
     <span class="hint">{Math.round(value.volume * 100)}%</span>
   </div>

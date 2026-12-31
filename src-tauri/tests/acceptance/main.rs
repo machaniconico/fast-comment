@@ -73,5 +73,11 @@ mod poll_youtube_poll;
 // 起動時に開くアプリと URL(.omc/plans/startup-launch.md)
 mod startup_launch;
 
+mod multi_mascot;
+mod assistant_seika;
+mod yukari_mascot;
+
 #[test]
 fn acceptance_harness_runs() {}
+mod live_settings;
+mod multi_backend_tts;

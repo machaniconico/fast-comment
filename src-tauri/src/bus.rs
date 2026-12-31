@@ -43,7 +43,7 @@ pub(crate) mod relay;
 /// broadcast チャネルの容量。UI/OBS の購読者が遅れても最新が優先される。
 const BROADCAST_CAPACITY: usize = 4096;
 /// UI へのバッチ送出間隔(約 60fps = 16ms)。
-const UI_BATCH_INTERVAL_MS: u64 = 16;
+pub(crate) const UI_BATCH_INTERVAL_MS: u64 = 16;
 /// 1回のリアクションIPCに載せる種類数上限。表示用だけをdropし、統計には影響させない。
 const MAX_REACTION_ITEMS_PER_UI_BATCH: usize = 256;
 /// 1回のモデレーションIPCに載せるイベント数上限(異常流量時の保険)。
@@ -304,6 +304,7 @@ pub struct Bus {
     effect_tx: broadcast::Sender<EffectTriggered>,
     stats_tx: watch::Sender<StatsSnapshot>,
     timer_tx: watch::Sender<TimerSnapshot>,
+    participation_tx: watch::Sender<ParticipationObsSnapshot>,
     poll_tx: watch::Sender<PollSnapshot>,
     obs_port: u16,
 }
@@ -327,6 +328,7 @@ impl Bus {
             effect_tx,
             stats_tx,
             timer_tx,
+            participation_tx: watch::channel(ParticipationObsSnapshot::default()).0,
             poll_tx: watch::channel(PollSnapshot::default()).0,
             obs_port,
         }
@@ -592,6 +594,16 @@ impl Bus {
         }
     }
 
+    pub(crate) fn publish_participation(&self, snapshot: ParticipationObsSnapshot) {
+        self.participation_tx.send_if_modified(|current| {
+            if *current == snapshot {
+                return false;
+            }
+            *current = snapshot;
+            true
+        });
+    }
+
     fn obs_state(&self, templates: TemplateStore, cancel: CancellationToken) -> ObsState {
         ObsState {
             cancel,
@@ -601,6 +613,7 @@ impl Bus {
             effect_tx: Arc::new(self.effect_tx.clone()),
             stats_tx: Arc::new(self.stats_tx.clone()),
             timer_tx: Arc::new(self.timer_tx.clone()),
+            participation_tx: self.participation_tx.clone(),
             poll_tx: Arc::new(self.poll_tx.clone()),
             templates: Arc::new(templates),
         }
@@ -645,13 +658,91 @@ struct ObsState {
     effect_tx: Arc<broadcast::Sender<EffectTriggered>>,
     stats_tx: Arc<watch::Sender<StatsSnapshot>>,
     timer_tx: Arc<watch::Sender<TimerSnapshot>>,
+    participation_tx: watch::Sender<ParticipationObsSnapshot>,
     poll_tx: Arc<watch::Sender<PollSnapshot>>,
     templates: Arc<TemplateStore>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParticipationObsSnapshot {
+    open: bool,
+    active: Vec<String>,
+    waiting: Vec<String>,
+    active_total: usize,
+    waiting_total: usize,
+}
+
+impl ParticipationObsSnapshot {
+    pub(crate) fn project(open: bool, roster: &[crate::model::Participant]) -> Self {
+        let mut snapshot = Self { open, ..Self::default() };
+        if open {
+            for person in roster {
+                let names = if person.picked {
+                    snapshot.active_total += 1;
+                    &mut snapshot.active
+                } else {
+                    snapshot.waiting_total += 1;
+                    &mut snapshot.waiting
+                };
+                if names.len() < 20 {
+                    names.push(if person.shared_anonymous {
+                        "匿名".into()
+                    } else {
+                        obs_display_name(&person.name)
+                    });
+                }
+            }
+        }
+        snapshot
+    }
+}
+
+fn obs_display_name(name: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    const LIMIT: usize = 128;
+    static VISIBLE_CHAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[^\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{2800}]")
+            .expect("visible character regex")
+    });
+    let name = name.trim();
+    let mut end = name.len();
+    if end > LIMIT {
+        end = 0;
+        for cluster in name.graphemes(true) {
+            if end + cluster.len() + '…'.len_utf8() > LIMIT {
+                break;
+            }
+            end += cluster.len();
+        }
+    }
+    let prefix = &name[..end];
+    if !VISIBLE_CHAR.is_match(prefix) {
+        return "名前なし".into();
+    }
+    if end < name.len() { format!("{prefix}…") } else { prefix.into() }
+}
+
+#[derive(Serialize)]
+struct ParticipationFrame {
+    participation: ParticipationObsSnapshot,
+}
+
+async fn send_participation(
+    socket: &mut WebSocket,
+    rx: &mut watch::Receiver<ParticipationObsSnapshot>,
+) -> Result<(), axum::Error> {
+    // watch の読み取りロックを送信まで保持しない。送信中の更新は次の tick で拾う。
+    let participation = rx.borrow_and_update().clone();
+    let json = serde_json::to_string(&ParticipationFrame { participation })
+        .expect("participation contains only strings, totals and a boolean");
+    socket.send(WsMessage::Text(json.into())).await
 }
 
 /// `/ws` のクエリ。`channel` 指定時は当該チャンネルのみに絞り込む(任意)。
 #[derive(Debug, Deserialize)]
 struct WsQuery {
+    participation: Option<String>,
     channel: Option<String>,
     /// `modEvents=1`(または `true`)のクライアントにだけ `{"moderation":[…]}` フレームを送る。
     /// 未指定・`0`・値なしは opt-out(改造テンプレに未知フレームを送らない)。
@@ -667,7 +758,7 @@ struct WsQuery {
     effect_events: Option<String>,
 }
 
-/// `modEvents` クエリ値が opt-in か。
+/// 各イベントのクエリ値が opt-in か。
 fn mod_events_opted_in(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1") | Some("true"))
 }
@@ -843,10 +934,12 @@ async fn ws_handler(
     let mod_rx = moderation_receiver(&state.mod_tx, &query);
     let achievement_rx = achievement_receiver(&state.achievement_tx, &query);
     let effect_rx = effect_receiver(&state.effect_tx, &query);
+    let participation_rx = mod_events_opted_in(query.participation.as_deref())
+        .then(|| state.participation_tx.subscribe());
     ws.on_upgrade(move |socket| {
         until_stopped(
             state.cancel,
-            handle_ws_client(socket, rx, mod_rx, achievement_rx, effect_rx, query.channel),
+            handle_ws_client(socket, rx, mod_rx, achievement_rx, effect_rx, participation_rx, query.channel),
         )
     })
 }
@@ -905,8 +998,14 @@ async fn handle_ws_client(
     mut mod_rx: Option<broadcast::Receiver<ModerationEvent>>,
     mut achievement_rx: Option<broadcast::Receiver<SequencedAchievement>>,
     mut effect_rx: Option<broadcast::Receiver<EffectTriggered>>,
+    mut participation_rx: Option<watch::Receiver<ParticipationObsSnapshot>>,
     channel: Option<String>,
 ) {
+    if let Some(rx) = &mut participation_rx {
+        if send_participation(&mut socket, rx).await.is_err() {
+            return;
+        }
+    }
     let mut ticker = interval(Duration::from_millis(UI_BATCH_INTERVAL_MS));
     // クライアント個別の bounded queue。溢れたら古いものから drop(最新優先)。
     let mut queue: std::collections::VecDeque<ChatMessage> = std::collections::VecDeque::new();
@@ -1030,11 +1129,16 @@ async fn handle_ws_client(
                         return;
                     }
                 }
-                // 最後にエフェクト(1 tick 1 フレーム)。
+                // エフェクト(1 tick 1 フレーム)。
                 let effects: Vec<EffectTriggered> = effect_held.drain(..).collect();
                 effect_held.append(&mut effect_queue);
                 if let Some(json) = effect_frame(&effects) {
                     if socket.send(WsMessage::Text(json.into())).await.is_err() {
+                        return;
+                    }
+                }
+                if let Some(rx) = &mut participation_rx {
+                    if rx.has_changed().unwrap_or(false) && send_participation(&mut socket, rx).await.is_err() {
                         return;
                     }
                 }
@@ -1338,6 +1442,7 @@ mod tests {
 
     fn query(mod_events: Option<&str>) -> WsQuery {
         WsQuery {
+            participation: None,
             achievement_events: None,
             effect_events: None,
             channel: None,
@@ -1491,6 +1596,213 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    fn person(name: &str, picked: bool) -> crate::model::Participant {
+        crate::model::Participant {
+            name: name.into(),
+            shared_anonymous: false,
+            picked,
+            platform: "private-platform".into(),
+            user_id: "private-id".into(),
+        }
+    }
+
+    #[test]
+    fn participation_bounds_order_and_privacy() {
+        let roster: Vec<_> = (0..45).map(|i| person(&format!("人{i}"), i % 2 == 0)).collect();
+        let snapshot = ParticipationObsSnapshot::project(true, &roster);
+        assert_eq!((snapshot.active_total, snapshot.waiting_total), (23, 22));
+        assert_eq!((snapshot.active.len(), snapshot.waiting.len()), (20, 20));
+        assert_eq!(snapshot.active[19], "人38");
+        assert_eq!(snapshot.waiting[19], "人39");
+        assert_eq!(obs_display_name(""), "名前なし");
+        assert_eq!(obs_display_name("　 "), "名前なし");
+        assert_eq!(obs_display_name(&"猫".repeat(43)), format!("{}…", "猫".repeat(41)));
+        let family = "👩‍👩‍👧‍👦";
+        let long = format!("{}{family}続き", "a".repeat(100));
+        assert_eq!(obs_display_name(&long), format!("{}{family}…", "a".repeat(100)));
+        assert_eq!(obs_display_name(&format!("a{long}")), format!("{}…", "a".repeat(101)));
+        assert_eq!(obs_display_name(&format!("a{}", "\u{301}".repeat(100))), "名前なし");
+        let escaped = format!("a{}", "\u{1}".repeat(127));
+        let roster: Vec<_> = (0..40).map(|i| person(&escaped, i < 20)).collect();
+        let frame = ParticipationFrame { participation: ParticipationObsSnapshot::project(true, &roster) };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert!(json.len() < 32 * 1024 && json.len() > 30000);
+        assert!(!json.contains("private") && !json.contains("userId"));
+    }
+
+    #[test]
+    fn anonymous_twitcasting_name_is_hidden_only_in_obs() {
+        use crate::sources::twitcasting::{event_to_chat, MapContext};
+
+        let msg = event_to_chat(
+            &serde_json::json!({
+                "type": "comment",
+                "message": "参加",
+                "isAnonymous": true,
+                "author": {"id": "private123", "name": "星野"}
+            }),
+            &MapContext { channel: "streamer", broadcaster_id: None, now_ms: 0 },
+        )
+        .unwrap();
+        let mut roster = [crate::participant_from_chat(&msg)];
+        assert_eq!(roster[0].name, "星野");
+        assert_eq!(
+            serde_json::to_value(&roster[0]).unwrap(),
+            serde_json::json!({
+                "platform": "twitcasting", "userId": "tc:anonymous", "name": "星野", "picked": false
+            })
+        );
+
+        for picked in [false, true] {
+            roster[0].picked = picked;
+            let snapshot = ParticipationObsSnapshot::project(true, &roster);
+            let names = if picked { &snapshot.active } else { &snapshot.waiting };
+            assert_eq!(names.as_slice(), ["匿名"]);
+            assert!(!serde_json::to_string(&snapshot).unwrap().contains("星野"));
+        }
+    }
+
+    #[test]
+    fn participation_snapshot_hides_anonymous_twitcasting_author_id() {
+        use crate::sources::twitcasting::{event_to_chat, MapContext};
+
+        let context = MapContext {
+            channel: "streamer",
+            broadcaster_id: None,
+            now_ms: 0,
+        };
+        let anonymous = event_to_chat(
+            &serde_json::json!({
+                "type": "comment",
+                "message": "参加",
+                "isAnonymous": true,
+                "author": {"id": "private123"}
+            }),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(anonymous.author.name, "private123");
+
+        let named = event_to_chat(
+            &serde_json::json!({
+                "type": "comment",
+                "message": "参加",
+                "author": {"id": "public_handle"}
+            }),
+            &context,
+        )
+        .unwrap();
+        let mut roster = [
+            crate::participant_from_chat(&anonymous),
+            crate::participant_from_chat(&named),
+        ];
+        let waiting = ParticipationObsSnapshot::project(true, &roster);
+        assert_eq!(waiting.waiting, ["匿名", "public_handle"]);
+        assert!(!serde_json::to_string(&waiting).unwrap().contains("private123"));
+
+        roster[0].picked = true;
+        let active = ParticipationObsSnapshot::project(true, &roster);
+        assert_eq!(active.active, ["匿名"]);
+        assert!(!serde_json::to_string(&active).unwrap().contains("private123"));
+    }
+
+    #[test]
+    fn participation_display_name_falls_back_for_invisible_characters() {
+        assert_eq!(obs_display_name("\u{2060}"), "名前なし");
+        for name in [
+            "\t\n\u{7f}\u{a0}\u{2028}\u{2029}",
+            "\u{00ad}\u{034f}\u{061c}\u{0600}\u{17b4}\u{17b5}\u{180e}",
+            "\u{200b}\u{200d}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}\u{feff}",
+            "\u{115f}\u{1160}\u{2800}\u{3164}\u{ffa0}",
+            "\u{fe00}\u{fe0f}\u{e0100}\u{e01ef}",
+            &"\u{2060} \u{3164}".repeat(40),
+        ] {
+            assert_eq!(obs_display_name(name), "名前なし", "{name:?}");
+        }
+        let visible = "\u{2060}猫\u{fe0f}👩‍👩‍👧‍👦";
+        assert_eq!(obs_display_name(visible), visible);
+    }
+
+    #[tokio::test]
+    async fn participation_replays_and_tracks_roster_across_ports() {
+        use futures_util::StreamExt;
+        let bus = test_bus();
+        let mut roster = vec![person("星野🎮", false), person("みずき", false)];
+        let publish = |open, list: &[crate::model::Participant]| {
+            let snapshot = ParticipationObsSnapshot::project(open, list);
+            bus.publish_participation(snapshot.clone());
+            serde_json::json!({"participation": snapshot})
+        };
+        let initial = publish(true, &roster);
+        let mut ws = ws_connect(&bus, "?participation=1&channel=other").await;
+        macro_rules! expect_frame {
+            ($expected:expr) => {{
+                let expected = $expected;
+                let message = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                    .await.unwrap().unwrap().unwrap();
+                let value: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(value, expected);
+            }};
+        }
+        expect_frame!(initial);
+        roster[0].picked = true;
+        publish(true, &roster);
+        expect_frame!(serde_json::json!({"participation":{
+            "open":true, "active":["星野🎮"], "waiting":["みずき"], "activeTotal":1, "waitingTotal":1
+        }}));
+        roster.remove(0);
+        expect_frame!(publish(true, &roster));
+        expect_frame!(publish(false, &roster));
+        let reopened = publish(true, &roster);
+        expect_frame!(reopened.clone());
+        ws.close(None).await.unwrap();
+        ws = ws_connect(&bus, "?participation=true").await;
+        expect_frame!(reopened);
+        roster.clear();
+        expect_frame!(publish(true, &roster));
+        publish(true, &roster);
+        assert!(collect_frames(&mut ws, Duration::from_millis(80)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn participation_racing_updates_converge_and_opt_out_preserves_chat() {
+        let bus = test_bus();
+        for query in ["", "?participation=", "?participation=0"] {
+            let mut ws = ws_connect(&bus, query).await;
+            bus.publish_participation(ParticipationObsSnapshot::project(true, &[person(query, false)]));
+            bus.publish(sample_chat("test"));
+            let frames = collect_frames(&mut ws, Duration::from_millis(200)).await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert!(frames[0].starts_with('['));
+            assert_eq!(bus.participation_tx.receiver_count(), 0);
+        }
+        let mut ws = ws_connect(&bus, "?participation=true").await;
+        for i in 0..100 {
+            bus.publish_participation(ParticipationObsSnapshot::project(true, &[person(&i.to_string(), true)]));
+            if i % 10 == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        let frames = collect_frames(&mut ws, Duration::from_millis(250)).await;
+        let last: serde_json::Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+        assert_eq!(last["participation"]["active"][0], "99");
+    }
+
+    #[tokio::test]
+    async fn participation_template_serves_relative_assets() {
+        let root = temp_root();
+        let builtin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates");
+        let base = serve(&builtin, &root.join("custom")).await;
+        let (status, html) = get_text(format!("{base}/?template=participation")).await;
+        assert_eq!(status, 200);
+        assert!(html.contains(r#"<base href="/participation/">"#));
+        for asset in ["app.js", "style.css"] {
+            let (status, body) = get_text(format!("{base}/participation/{asset}")).await;
+            assert_eq!(status, 200);
+            assert!(!body.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1729,7 +2041,7 @@ mod tests {
             )
             .unwrap();
         let mut clients = Vec::new();
-        for path in ["ws", "stats", "timer", "poll"] {
+        for path in ["ws", "ws?participation=1", "stats", "timer", "poll"] {
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/{path}"))
                 .await
                 .unwrap();

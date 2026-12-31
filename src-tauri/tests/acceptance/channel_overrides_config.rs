@@ -92,6 +92,7 @@ fn overrides_roundtrip_camel_case() {
     assert_eq!(
         back.channels[0].overrides.tts_voice,
         Some(ChannelTtsVoice {
+            assistant_seika_cid: None,
             voicevox_speaker: Some(3),
             bouyomi_voice: Some(-5),
             web_speech_voice: Some("Haruka".to_string()),

@@ -14,6 +14,7 @@ import { isListenerDeleted, type ChatMessage, type ListenerUpdate, type Moderati
 import { activeFilterCount, prependCapped, defaultDisplayFilter, isDefaultFilter, matchesDisplayFilter, normalizeDisplayFilter, type DisplayFilter } from './displayFilter';
 import { alertFor } from './soundEffects';
 import { carryModeration, moderationMatcher, RecentModerationLog } from './moderationEvents';
+import { writable } from 'svelte/store';
 import { onChatBatch, onModerationBatch, startModerationListener, startChatListener, startListenerUpdatedListener, startTtsSpeakListener, startTtsCancelListener, startTtsAudioListener, getConfig } from './ipc';
 
 const DEFAULT_MAX_BUFFER = 2000;
@@ -153,6 +154,8 @@ class CommentStore {
   // Notification prefs, loaded from config.ui at init and updated live by Settings.
   notifySound: boolean = $state(false);
   notifyVolume: number = $state(0.5);
+  private readonly ttsVolume = writable(1);
+  private ttsVolumeInitialized = false;
   // Sound-effect playback. Rust decides *which* sound (msg.sound) and throttles; the UI only plays it.
   soundVolume: number = $state(0.6);
   /** Set by Notifier. Plain field (not reactive): called once per message that carries a sound. */
@@ -575,6 +578,12 @@ class CommentStore {
   }
 
   /** Update the sound-effect volume live (called by Settings and at init). */
+  setTtsVolume(volume: number): void {
+    if (!Number.isFinite(volume)) return;
+    this.ttsVolumeInitialized = true;
+    this.ttsVolume.set(Math.min(1, Math.max(0, volume)));
+  }
+
   setSoundVolume(volume: number): void {
     if (Number.isFinite(volume)) this.soundVolume = Math.min(1, Math.max(0, volume));
   }
@@ -608,12 +617,10 @@ class CommentStore {
   /** Call once from App.svelte onMount to start Tauri IPC listeners. */
   async init(): Promise<() => void> {
     const config = await getConfig();
+    // App may already have applied a newer snapshot or a live draft during the read.
+    if (config && !this.ttsVolumeInitialized) this.setTtsVolume(config.tts.options.masterVolume ?? 1);
     if (config && config.ui.maxBuffer > 0) {
       this.setMaxBuffer(config.ui.maxBuffer);
-    }
-    if (config) {
-      this.setNotify(config.ui.notifySound ?? false, config.ui.notifyVolume ?? 0.5);
-      this.setSoundVolume(config.soundEffects?.volume ?? 0.6);
     }
     // allSettled: if one listener fails to register, release the ones that did.
     const results = await Promise.allSettled([
@@ -621,7 +628,7 @@ class CommentStore {
       startModerationListener(),
       startTtsSpeakListener(),
       startTtsCancelListener(),
-      startTtsAudioListener(),
+      startTtsAudioListener(this.ttsVolume),
       startListenerUpdatedListener((u) => this.applyListenerUpdate(u)),
     ]);
     const unlisteners: Array<() => void> = [];

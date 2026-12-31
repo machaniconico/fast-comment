@@ -521,7 +521,7 @@ fn parse_virtual_gift_notice(r: &Value, channel: &str) -> Option<ChatMessage> {
     ))
 }
 
-fn find_value_by_key<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+pub(super) fn find_value_by_key<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     match value {
         Value::Object(map) => {
             for key in keys {
@@ -539,7 +539,7 @@ fn find_value_by_key<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     }
 }
 
-fn parse_u64_value(value: &Value) -> Option<u64> {
+pub(super) fn parse_u64_value(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))

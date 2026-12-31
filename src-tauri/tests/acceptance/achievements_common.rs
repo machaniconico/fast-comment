@@ -130,6 +130,7 @@ pub fn with_badge(mut m: ChatMessage, kind: &str) -> ChatMessage {
 
 pub fn started(platform: Platform, identifier: &str, stream_id: &str) -> LiveEvent {
     LiveEvent::Started(LiveStream {
+        orientation: Default::default(),
         platform,
         channel_identifier: identifier.to_string(),
         stream_id: stream_id.to_string(),

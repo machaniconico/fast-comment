@@ -471,6 +471,7 @@ impl NiconicoSource {
         super::send_live_event(
             tx,
             LiveEvent::Started(LiveStream {
+                orientation: Default::default(),
                 platform: Platform::Niconico,
                 channel_identifier: self.identifier.clone(),
                 stream_id: program_id.clone(),

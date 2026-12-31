@@ -37,6 +37,7 @@ pub fn voice_ov(voicevox: Option<u32>, bouyomi: Option<i16>, web: Option<&str>) 
         tts_enabled: None,
         sound_enabled: None,
         tts_voice: Some(ChannelTtsVoice {
+            assistant_seika_cid: None,
             voicevox_speaker: voicevox,
             bouyomi_voice: bouyomi,
             web_speech_voice: web.map(str::to_owned),

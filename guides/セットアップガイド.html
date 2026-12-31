@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fast-comment セットアップガイド</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f8fafc;
+      --ink: #0f172a;
+      --card: #ffffff;
+      --muted: #475569;
+      --line: #cbd5e1;
+      --accent: #16545c;
+      --tint: #ecf5f5;
+      font-family: "Yu Gothic UI", Meiryo, "Noto Sans CJK JP", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      line-height: 1.8;
+      overflow-wrap: anywhere;
+    }
+    .page {
+      max-width: 920px;
+      margin-inline: auto;
+      padding: clamp(1rem, 4vw, 2.5rem);
+    }
+    header { border-top: 4px solid var(--accent); padding-top: 1.5rem; }
+    .product { margin: 0; color: var(--accent); font-weight: 700; }
+    h1, h2 {
+      font-family: "Yu Mincho", "Noto Serif CJK JP", serif;
+      line-height: 1.4;
+      margin: 0 0 1rem;
+    }
+    h1 { font-size: clamp(1.85rem, 5vw, 3rem); }
+    h2 { font-size: clamp(1.35rem, 3vw, 1.8rem); }
+    h3 { margin: 1.75rem 0 .5rem; font-size: 1.125rem; line-height: 1.5; }
+    h4 { margin: 1rem 0 .35rem; }
+    p { margin: .5rem 0 .9rem; }
+    ul, ol { padding-inline-start: 1.5rem; margin-block: .5rem 1rem; }
+    li + li { margin-top: .35rem; }
+    a { color: var(--accent); text-underline-offset: .2em; }
+    a:hover { text-decoration-thickness: .15em; }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .toc {
+      margin-block: 1.5rem;
+      padding: .9rem 1rem;
+      background: var(--card);
+      border: 1px solid var(--line);
+    }
+    .toc ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0 1.25rem;
+      padding: 0;
+      margin: 0;
+      list-style: none;
+    }
+    .toc li { margin: 0; }
+    .toc a { display: inline-flex; align-items: center; min-height: 44px; }
+    article {
+      margin-block: 1.25rem;
+      padding: clamp(1rem, 3.5vw, 2rem);
+      background: var(--card);
+      border: 1px solid var(--line);
+      scroll-margin-top: 1rem;
+    }
+    article:target { border-color: var(--accent); }
+    figure {
+      margin: 1rem 0 1.5rem;
+      border: 1px solid var(--line);
+      background: var(--paper);
+    }
+    img { display: block; width: 100%; height: auto; }
+    figcaption { padding: .65rem .85rem; color: var(--muted); font-size: .9rem; }
+    .steps { padding: 0; list-style: none; counter-reset: step; }
+    .steps > li {
+      position: relative;
+      padding-inline-start: 2.5rem;
+      margin-block: .65rem;
+      counter-increment: step;
+    }
+    .steps > li::before {
+      content: counter(step);
+      position: absolute;
+      inset: .1em auto auto 0;
+      width: 1.65rem;
+      line-height: 1.55rem;
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      background: var(--tint);
+      text-align: center;
+      font-weight: 700;
+    }
+    code {
+      padding: .1em .25em;
+      background: var(--paper);
+      font-family: Consolas, "Yu Gothic UI", monospace;
+    }
+    .note { padding: .75rem 1rem; border-inline-start: 3px solid var(--accent); background: var(--tint); }
+    .note p { margin: 0; }
+    dt { margin-top: 1.15rem; font-weight: 700; }
+    dd { margin: .25rem 0 .75rem; }
+    @media print {
+      @page { margin: 14mm; }
+      :root { --paper: #ffffff; --ink: #000000; --muted: #333333; --accent: #22474b; }
+      body { font-size: 10.5pt; }
+      .page { max-width: none; padding: 0; }
+      .toc, article { padding: 0; border: 0; }
+      .toc a { min-height: 0; }
+      article { margin-block: 1.5rem; }
+      h1, h2, h3, h4, dt { break-after: avoid; }
+      figure, .note { break-inside: avoid; }
+      p, li, dd { widows: 2; orphans: 2; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <p class="product">fast-comment</p>
+      <h1>セットアップガイド</h1>
+      <p>配信サイトを接続し、コメントを受信できたら、読み上げや OBS の表示を設定します。</p>
+    </header>
+
+    <nav class="toc" aria-labelledby="contents-title">
+      <strong id="contents-title">目次</strong>
+      <ul>
+        <li><a href="#connections">1. 配信サイト接続</a></li>
+        <li><a href="#mascots">2. マスコットと読み上げ</a></li>
+        <li><a href="#obs">3. OBS Studio 連携</a></li>
+        <li><a href="#faq">4. よくある質問・データ保存先</a></li>
+      </ul>
+    </nav>
+
+    <main>
+      <article id="connections">
+        <h2>1. 配信サイト接続（YouTube・X・Twitch・ニコ生・ツイキャス）</h2>
+        <figure>
+          <img src="images/01_channel_setup_flow.jpg" alt="YouTube のチャンネル登録と X ライブ配信の接続手順" width="1344" height="756" />
+          <figcaption>YouTube はチャンネル登録で配信を待機できます。X は配信 URL での接続と、認証情報を使うアカウント登録を選べます。</figcaption>
+        </figure>
+
+        <h3>YouTube</h3>
+        <ol class="steps" role="list">
+          <li>チャンネル追加欄で「YouTube」を選び、チャンネルを登録します。<code>@ハンドル名</code>、<code>https://www.youtube.com/@ハンドル名</code>、<code>UC</code> で始まる24文字のチャンネル ID、<code>https://www.youtube.com/channel/UC...</code> が使えます。配信開始を自動で検知して接続します。</li>
+          <li>特定の1配信を受信するときは、<code>https://www.youtube.com/watch?v=動画ID</code>、<code>https://www.youtube.com/live/動画ID</code>、または11文字の動画 ID を入力します。</li>
+          <li>枠ごとの読み上げを変えるには、チャンネルチップを右クリックして「この枠の設定…」を開きます。読み上げの ON/OFF と声を枠ごとに指定できます。ユーザー名の読み方は「TTS（読み上げ）」の「名前の読み方」で全体に設定します。</li>
+        </ol>
+        <p>必要に応じて、設定の「YouTube低遅延受信」に YouTube Data API v3 の API キーを設定します。未設定でも InnerTube 経由で受信できます。アプリからコメントを投稿するには YouTube OAuth でアカウントを接続します。</p>
+
+        <h3>X（旧Twitter）ライブ配信</h3>
+        <h4>配信を指定して受信する</h4>
+        <p>「X」を選び、<code>https://x.com/i/broadcasts/{ID}</code> またはブロードキャスト ID を入力します。ログイン不要で受信でき、名前は「ユーザー1234」のように表示されます。</p>
+        <h4>アカウントを登録して自動検知し、ユーザー名を表示する</h4>
+        <ol class="steps" role="list">
+          <li>チャンネル追加欄でプラットフォームの「X」を選びます。自動判定では <code>@アカウント名</code> は YouTube として優先的に解釈されます。</li>
+          <li>ブラウザで自分の X アカウントにログインし、<kbd>F12</kbd> で開発者ツールを開きます。「アプリケーション（Application）」→「Cookie」→「https://x.com」を選びます。</li>
+          <li><code>auth_token</code> と <code>ct0</code> の値を fast-comment の設定「コメント投稿（送信）」の「X auth_token」と「X ct0」へ貼り付け、「設定を保存」を押します。その後、<code>@アカウント名</code> を登録します。</li>
+        </ol>
+        <aside class="note">
+          <p><strong>Cookie の取り扱い</strong>　Cookie はこの PC に保存され、X への認証リクエストに使われます。他人や第三者のサービスには共有しないでください。配信や画面共有への映り込みにも注意してください。</p>
+        </aside>
+
+        <h3>Twitch・ニコニコ生放送・ツイキャス</h3>
+        <dl>
+          <dt>Twitch</dt>
+          <dd>チャンネル名、または <code>https://www.twitch.tv/チャンネル名</code> を追加します。ログイン不要で受信できます。</dd>
+          <dt>ニコニコ生放送</dt>
+          <dd><code>https://live.nicovideo.jp/watch/lv...</code> のような番組 URL、または <code>lv...</code> の番組 ID を追加します。ログイン不要で受信できます。</dd>
+          <dt>ツイキャス</dt>
+          <dd>ユーザー ID（<code>c:...</code> など）、または <code>https://twitcasting.tv/ユーザー名</code> を追加します。ログイン不要の経路を使えます。公式 API を使う場合は設定から公式ログインし、「取得経路」を選んで保存します。変更はチャンネルの再追加かアプリの再起動後に反映されます。</dd>
+        </dl>
+      </article>
+
+      <article id="mascots">
+        <h2>2. Live2D マスコット（最大3人）＆ VOICEVOX ランダム読み上げ</h2>
+        <figure>
+          <img src="images/02_live2d_voicevox_flow.jpg" alt="VOICEVOX と Live2D 素材を準備し、3人の透過ウィンドウとランダム読み上げを使う流れ" width="1344" height="756" />
+          <figcaption>キャラの ON は読み上げ担当の候補を指定する設定です。透過ウィンドウはキャラごとに表示できます。</figcaption>
+        </figure>
+
+        <aside class="note">
+          <p><strong>別途必要なもの</strong>　fast-comment に同梱されるのは連携の仕組みです。Cubism Core、Live2D モデル、VOICEVOX は利用条件を確認して導入してください。</p>
+        </aside>
+
+        <h3>VOICEVOX を準備する</h3>
+        <ol class="steps" role="list">
+          <li><a href="https://voicevox.hiroshiba.jp/" target="_blank" rel="noopener noreferrer">VOICEVOX 公式サイト</a>から入手し、VOICEVOX を起動します。</li>
+          <li>設定「TTS（読み上げ）」を開いて読み上げを有効にします。バックエンド欄の横にある「ずんだもん」「四国めたん」「春日部つむぎ」のチェックボックスから使うキャラを ON にします。複数選択でき、ON にするとバックエンドが VOICEVOX に切り替わります。</li>
+          <li>「接続テスト」で接続を確認し、「設定を保存」を押します。読み上げ中は VOICEVOX を起動しておきます。</li>
+        </ol>
+
+        <h3>Live2D 素材を登録する</h3>
+        <ol class="steps" role="list">
+          <li>マスコットのセットアップで Cubism Core 5-r.5 の利用条件（EULA）を確認して同意します。ai-teacher から対応する Core を引き継げる場合はそれを使い、なければ公式配布ファイルをダウンロードします。</li>
+          <li>配布ページでモデルの利用条件を確認し、素材を用意します。
+            <ul>
+              <li><a href="https://www.live2d.com/learn/sample/zundamon/" target="_blank" rel="noopener noreferrer">ずんだもん（Live2D）</a></li>
+              <li><a href="https://zunko.jp/" target="_blank" rel="noopener noreferrer">四国めたん（東北ずん子・ずんだもんプロジェクト）</a></li>
+              <li><a href="https://booth.pm/items/8818575" target="_blank" rel="noopener noreferrer">春日部つむぎ（BOOTH）</a></li>
+            </ul>
+          </li>
+          <li>VTube Studio（Steam 版）や ai-teacher の自動検出候補から取り込むか、配布 ZIP または展開済みの <code>.model3.json</code> ファイルの絶対パスを指定します。共有ライブラリから各キャラのモデルを選びます。</li>
+        </ol>
+
+        <h3>表示、読み上げ、リアクションを設定する</h3>
+        <ul>
+          <li>キャラの ON はその場で保存されます。モデルを選んだ状態で「表示する」を押すと、キャラごとに独立した透過ウィンドウが開きます。</li>
+          <li>全員を非表示にしても、ON のキャラは読み上げの候補に残ります。候補が複数いる場合は、コメントごとに担当を抽選します。「ランダム」と「同じキャラの連続を避ける」を選べます。</li>
+          <li>「ずんだもん語尾変換」を有効にした場合、マスコット担当の読み上げでは、ずんだもんが担当するコメントだけに適用されます。</li>
+          <li>リアクション対象は「表示中の全員」または「読み上げ担当のみ」を選びます。表示中の担当だけが音声に合わせて口パクし、ほかのキャラはモデルに備わった自然な呼吸や物理揺れで待機します。</li>
+        </ul>
+      </article>
+
+      <article id="obs">
+        <h2>3. OBS Studio 連携（コメント欄・目標ゲージ・弾幕・3キャラ配置）</h2>
+        <figure>
+          <img src="images/03_obs_overlay_flow.jpg" alt="OBS の配信画面にコメント欄、目標ゲージ、弾幕、3人のマスコットを配置する例" width="1344" height="756" />
+          <figcaption>コメントや演出はブラウザソースを追加し、キャラはウィンドウキャプチャで1人ずつ配置します。</figcaption>
+        </figure>
+
+        <h3>コメントを配信画面に載せる</h3>
+        <ol class="steps" role="list">
+          <li>OBS と同じ PC で fast-comment を起動します。設定の「OBSオーバーレイ URL」でテンプレートを選び、URL をコピーします。既定ポートは <code>11180</code> です。</li>
+          <li>OBS のシーンで「ソース」の「＋」→「ブラウザ」を選び、URL 欄に貼り付けます。幅・高さを設定し、プレビュー上で位置を調整します。</li>
+          <li>新着コメントで表示を確認します。標準のコメント欄は <code>default</code>、吹き出し風は <code>bubble</code>、横帯は <code>ticker</code> です。テンプレートやポートを変えたら URL をコピーし直します。</li>
+        </ol>
+
+        <h3>ゲージ、弾幕、キーワードエフェクトを重ねる</h3>
+        <dl>
+          <dt>目標ゲージ</dt>
+          <dd>「目標（Goals）」でゲージを有効にし、指標と目標値を設定します。ゲージ用 URL を別のブラウザソースに貼り付けます。</dd>
+          <dt>弾幕オーバーレイ</dt>
+          <dd>「弾幕（画面を流れるコメント）」から「OBS弾幕オーバーレイ用URL」（<code>danmaku</code>）をコピーし、ブラウザソースに設定します。弾幕を流す範囲にソースを広げ、文字サイズや表示位置を調整します。自分の画面で見る場合は fast-comment 側の弾幕窓を使えます。</dd>
+          <dt>キーワードエフェクト</dt>
+          <dd>「キーワードエフェクト」でエフェクトを有効にし、キーワードと絵文字などを登録します。表示先を OBS またはアプリと OBS の両方にして保存し、「OBSエフェクト用URL」（<code>effects</code>）を別のブラウザソースに設定し、規則の「テスト」で表示を確認します。</dd>
+          <dt>効果音</dt>
+          <dd>fast-comment の設定「効果音」で、投げ銭や初コメントなどに鳴らす音を選びます。配信に入れるには fast-comment の音声を OBS で取り込み、音声ミキサーで確認します。</dd>
+        </dl>
+
+        <h3>3人のマスコットを個別に配置する</h3>
+        <ol class="steps" role="list">
+          <li>fast-comment で配信画面に載せたいマスコットを表示します。</li>
+          <li>OBS でキャラごとに「ウィンドウキャプチャ」を追加し、<code>fast-comment マスコット（キャラ名）</code> のタイトルから選びます。</li>
+          <li>位置とサイズを調整します。マウスをマスコットの外へ移動すると操作枠が自動で消えます。OBS のプレビューで確認します。</li>
+        </ol>
+      </article>
+
+      <article id="faq">
+        <h2>4. よくある質問・データ保存先</h2>
+        <dl>
+          <dt>OBS にコメントが出ないときは？</dt>
+          <dd>fast-comment が起動していること、OBS のソースが表示状態であること、URL のポートが fast-comment の設定と一致していることを確認します。配信サイトを接続し、新着コメントで確かめます。</dd>
+          <dt>VOICEVOX の声が出ないときは？</dt>
+          <dd>VOICEVOX が起動していること、fast-comment の読み上げが有効であることを確認し、設定の接続テストを試します。特定の枠だけで声が出ない場合は「この枠の設定…」も確認します。</dd>
+          <dt>共有ライブラリからモデルを削除すると、元のファイルはどうなりますか？</dt>
+          <dd>取り込み元の ZIP やモデルフォルダは PC に残ります。必要なときは元データから再度取り込めます。</dd>
+          <dt>設定やバックアップはどこにありますか？</dt>
+          <dd>エクスプローラーのアドレス欄に <code>%APPDATA%\dev.skyfade.fastcomment\</code> を貼り付けて開きます。設定は <code>config.json</code>、取り込んだ素材は <code>live2d</code>、自動バックアップは <code>backups\auto</code> にあります。</dd>
+          <dt>何が自動でバックアップされますか？</dt>
+          <dd>既定で自動バックアップが有効になっており、設定や効果音などを ZIP に保存して最新10世代を残します。設定の「自動バックアップ」から手動作成や復元ができます。認証情報と Live2D 素材は対象外です。配布 ZIP などの元データは別途保管してください。</dd>
+        </dl>
+        <p>テキスト版の一覧は <a href="00_はじめにお読みください.txt">00_はじめにお読みください.txt</a> にあります。</p>
+      </article>
+    </main>
+  </div>
+</body>
+</html>

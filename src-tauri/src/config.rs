@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ChannelTtsVoice {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub assistant_seika_cid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voicevox_speaker: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,7 +27,8 @@ pub struct ChannelTtsVoice {
 
 impl ChannelTtsVoice {
     pub fn is_empty(&self) -> bool {
-        self.voicevox_speaker.is_none()
+        self.assistant_seika_cid.is_none()
+            && self.voicevox_speaker.is_none()
             && self.bouyomi_voice.is_none()
             && self.web_speech_voice.is_none()
     }
@@ -129,6 +132,7 @@ pub struct ChannelConfig {
     /// 接続元プラットフォーム。
     pub platform: ChannelPlatform,
     /// Twitch: チャンネル名 / YouTube: videoId or 配信URL。
+    #[serde(alias="channelId")]
     pub identifier: String,
     /// この行を有効にするか(false なら接続しない)。
     #[serde(default = "default_true")]
@@ -787,6 +791,8 @@ impl Default for WelcomeConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TtsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// 優先バックエンド。`available()==false` なら Web Speech へフォールバック。
     #[serde(default)]
     pub backend: TtsBackendKind,
@@ -798,6 +804,7 @@ pub struct TtsConfig {
 impl Default for TtsConfig {
     fn default() -> Self {
         TtsConfig {
+            enabled:true,
             backend: TtsBackendKind::default(),
             options: TtsOptions::default(),
         }
@@ -808,6 +815,7 @@ impl Default for TtsConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum TtsBackendKind {
+    AssistantSeika,
     /// 棒読みちゃん(TCP 127.0.0.1:50001)。
     Bouyomi,
     /// VOICEVOX(HTTP 127.0.0.1:50021)。
@@ -867,9 +875,24 @@ fn default_tts_name_format() -> String {
 }
 
 /// 読み上げの整形/エンジン調整パラメータ。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TtsOptions {
+    #[serde(default)]
+    pub assistant_seika_path: String,
+    #[serde(default)]
+    pub voiceroid2_path: String,
+    #[serde(default = "crate::tts::seika::default_url")]
+    pub assistant_seika_url: String,
+    #[serde(default = "crate::tts::seika::default_user")]
+    pub assistant_seika_username: String,
+    #[serde(default)]
+    pub assistant_seika_effects: std::collections::BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_seika_cid: Option<u32>,
+    /// 未指定なら棒読みちゃん本体の音量設定を優先できる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_volume: Option<f32>,
     /// 棒読み: 接続先ホスト。
     #[serde(default = "default_bouyomi_host")]
     pub bouyomi_host: String,
@@ -935,6 +958,9 @@ pub struct TtsOptions {
     /// 絵文字/エモートを読み上げから除去するか。
     #[serde(default = "default_true")]
     pub strip_emoji: bool,
+    /// 読み上げ本文の語尾をずんだもん風に変換するか。既定 false。
+    #[serde(default)]
+    pub zundamon_style: bool,
     /// 1メッセージあたりの最大読み上げ文字数(超過分はカット)。
     #[serde(default = "default_max_read_len")]
     pub max_length: usize,
@@ -945,6 +971,9 @@ pub struct TtsOptions {
     /// VOICEVOX 互換エンジンの種別(プリセット URL の切替に使う)。
     #[serde(default)]
     pub voicevox_engine: VoicevoxEngineKind,
+    /// ローカル VOICEVOX エンジンの自動起動。
+    #[serde(default = "default_true")]
+    pub voicevox_auto_launch: bool,
     /// VOICEVOX 音声パラメータの全体上書き(None は上書きしない)。
     #[serde(default)]
     pub voicevox_params: VoicevoxParams,
@@ -959,15 +988,28 @@ pub struct TtsOptions {
     pub templates: TtsTemplates,
 }
 
+impl std::fmt::Debug for TtsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TtsOptions").finish_non_exhaustive()
+    }
+}
+
 impl Default for TtsOptions {
     fn default() -> Self {
         TtsOptions {
+            assistant_seika_url: crate::tts::seika::default_url(),
+            assistant_seika_username: crate::tts::seika::default_user(),
+            assistant_seika_effects: Default::default(),
+            assistant_seika_cid: None,
+            master_volume: None,
             bouyomi_host: default_bouyomi_host(),
             bouyomi_port: default_bouyomi_port(),
             bouyomi_speed: -1,
             bouyomi_volume: -1,
             bouyomi_tone: -1,
             bouyomi_voice: 0,
+            assistant_seika_path: String::new(),
+            voiceroid2_path: String::new(),
             bouyomi_path: String::new(),
             bouyomi_launch_elevated: false,
             voicevox_url: default_voicevox_url(),
@@ -983,9 +1025,11 @@ impl Default for TtsOptions {
             skip_commands: false,
             omit_url: true,
             strip_emoji: true,
+            zundamon_style: false,
             max_length: default_max_read_len(),
             dictionary: Vec::new(),
             voicevox_engine: VoicevoxEngineKind::default(),
+            voicevox_auto_launch: true,
             voicevox_params: VoicevoxParams::default(),
             auto_speed: TtsAutoSpeed::default(),
             queue: TtsQueueLimits::default(),
@@ -1129,8 +1173,34 @@ fn clamp_f32(v: &mut f32, lo: f32, hi: f32, default: f32) {
 }
 
 impl TtsOptions {
+    pub fn bouyomi_packet_volume(&self) -> i16 {
+        let base = match self.bouyomi_volume {
+            -1 if self.master_volume.is_none() => return -1,
+            -1 => 100,
+            n => n.clamp(0, 100),
+        };
+        let master = self.master_volume.unwrap_or(1.0).clamp(0.0, 1.0);
+        if master == 1.0 {
+            return base;
+        }
+        if master.is_nan() || master < 0.005 {
+            return 0;
+        }
+        // Restore the shortest decimal and multiply as integers so exact
+        // half units stay exact, including values finer than a slider step.
+        // In [0.005, 1), the f32 decimal has at most 11 fractional digits.
+        let decimal = master.to_string();
+        let fraction = decimal.strip_prefix("0.").unwrap();
+        let numerator: u64 = fraction.parse().unwrap();
+        let scale = 10_u64.pow(fraction.len() as u32);
+        ((base as u64 * numerator + scale / 2) / scale) as i16
+    }
+
     /// 範囲外の値をクランプする(`AppConfig::load` と `update_config` から呼ぶ)。
     pub fn normalize(&mut self) {
+        self.assistant_seika_path = self.assistant_seika_path.trim().into();
+        self.voiceroid2_path = self.voiceroid2_path.trim().into();
+        self.master_volume = self.master_volume.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         let p = &mut self.voicevox_params;
         clamp_opt(&mut p.speed_scale, 0.5, 2.0);
         clamp_opt(&mut p.pitch_scale, -0.15, 0.15);
@@ -1297,10 +1367,17 @@ pub struct NiconicoOverrides {
     pub endpoints: std::collections::HashMap<String, String>,
 }
 
+impl std::fmt::Debug for CredentialsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialsConfig { .. }")
+    }
+}
 /// チャット送信・外部API利用に使う認証情報。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialsConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assistant_seika_password: String,
     /// Twitch 投稿用 OAuth token。`oauth:` prefix は送信時に正規化する。
     #[serde(default)]
     pub twitch_oauth: String,
@@ -1342,6 +1419,25 @@ pub struct CredentialsConfig {
 
 pub(crate) const MIN_OAUTH_CALLBACK_PORT: u16 = 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YoutubePostOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+impl<'de> Deserialize<'de> for YoutubePostOrientation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(deserializer)?.as_str() {
+            Some("vertical") => Self::Vertical,
+            Some("both") => Self::Both,
+            _ => Self::Horizontal,
+        })
+    }
+}
+
 /// X 自動告知の設定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1352,6 +1448,8 @@ pub struct XPostConfig {
     /// "button" | "auto"
     pub intent_open: String,
     pub combine: bool,
+    #[serde(default)]
+    pub youtube_orientation: YoutubePostOrientation,
     pub template: String,
     pub delay_secs: u32,
     pub stale_minutes: u32,
@@ -1369,6 +1467,7 @@ impl Default for XPostConfig {
             mode: "intent".to_string(),
             intent_open: "button".to_string(),
             combine: false,
+            youtube_orientation: YoutubePostOrientation::default(),
             template: DEFAULT_X_POST_TEMPLATE.to_string(),
             delay_secs: 60,
             stale_minutes: 15,
@@ -1470,10 +1569,200 @@ impl LogConfig {
     }
 }
 
-/// アプリ全体設定のルート。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AppConfig {
+enum MascotCharacter {
+    #[default]
+    Off,
+    Zundamon,
+    Metan,
+    Tsumugi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MascotId {
+    Zundamon,
+    Metan,
+    Tsumugi,
+    Yukari,
+}
+
+impl MascotId {
+    pub const ALL: [Self; 4] = [Self::Zundamon, Self::Metan, Self::Tsumugi, Self::Yukari];
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MascotRepeatMode {
+    #[default]
+    Random,
+    AvoidConsecutive,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MascotReactionMode {
+    #[default]
+    AllVisible,
+    SpeakerOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MascotConfig {
+    pub characters: MascotCharacters,
+    pub repeat_mode: MascotRepeatMode,
+    pub reaction_mode: MascotReactionMode,
+    #[serde(default = "default_true")]
+    pub expressions_enabled: bool,
+}
+
+impl Default for MascotConfig {
+    fn default() -> Self {
+        Self {
+            characters: Default::default(),
+            repeat_mode: Default::default(),
+            reaction_mode: Default::default(),
+            expressions_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MascotSlotConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_backend: Option<TtsBackendKind>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub assistant_seika_cid: Option<u32>,
+    pub enabled: bool,
+    pub show_on_startup: bool,
+    pub always_on_top: bool,
+    pub flip_x: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voicevox_speaker_id: Option<u32>,
+}
+
+impl TtsBackendKind {
+    pub(crate) fn engine(value: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(serde_json::Value::String(value.as_str()?.into())).ok().filter(|kind| *kind != Self::None)
+    }
+
+    pub(crate) fn slot(self, id: MascotId, mascot: &MascotConfig) -> Self {
+        mascot.characters[id].tts_backend.unwrap_or_else(|| match self {
+            Self::Voicevox | Self::Bouyomi if id == MascotId::Yukari => Self::AssistantSeika,
+            _ => self,
+        })
+    }
+}
+
+impl AppConfig {
+    pub(crate) fn active_engine(&self, engine: TtsBackendKind) -> bool {
+        let parent = self.tts.backend;
+        parent != TtsBackendKind::None && (parent == engine || MascotId::ALL.into_iter().any(|id| {
+            self.mascot.characters[id].enabled && parent.slot(id, &self.mascot) == engine
+        }))
+    }
+}
+
+impl Default for MascotSlotConfig {
+    fn default() -> Self {
+        Self {
+            tts_backend: None,
+            enabled: false,
+            show_on_startup: false,
+            always_on_top: true,
+            flip_x: false,
+            voicevox_speaker_id: None,
+            assistant_seika_cid: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MascotCharacters {
+    pub zundamon: MascotSlotConfig,
+    pub metan: MascotSlotConfig,
+    pub tsumugi: MascotSlotConfig,
+    pub yukari: MascotSlotConfig,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Live2dConfig {
+    pub model_ids: MascotModelIds,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MascotModelIds {
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub zundamon: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub metan: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub tsumugi: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub yukari: Option<String>,
+}
+
+macro_rules! mascot_index {
+    ($map:ty, $row:ty) => {
+        impl std::ops::Index<MascotId> for $map {
+            type Output = $row;
+            fn index(&self, id: MascotId) -> &Self::Output {
+                match id {
+                    MascotId::Zundamon => &self.zundamon,
+                    MascotId::Metan => &self.metan,
+                    MascotId::Tsumugi => &self.tsumugi,
+                    MascotId::Yukari => &self.yukari,
+                }
+            }
+        }
+        impl std::ops::IndexMut<MascotId> for $map {
+            fn index_mut(&mut self, id: MascotId) -> &mut Self::Output {
+                match id {
+                    MascotId::Zundamon => &mut self.zundamon,
+                    MascotId::Metan => &mut self.metan,
+                    MascotId::Tsumugi => &mut self.tsumugi,
+                    MascotId::Yukari => &mut self.yukari,
+                }
+            }
+        }
+    };
+}
+mascot_index!(MascotCharacters, MascotSlotConfig);
+mascot_index!(MascotModelIds, Option<String>);
+
+pub(crate) fn normalize_live2d_model_id(value: &str) -> Option<String> {
+    uuid::Uuid::parse_str(value.trim())
+        .ok()
+        .map(|id| id.to_string())
+}
+
+fn deserialize_live2d_model_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(normalize_live2d_model_id))
+}
+
+// 移行後の入力にも同じフィールド定義と serde のパス追跡を使う。
+macro_rules! app_config {
+    ($($fields:tt)*) => {
+        /// アプリ全体設定のルート。
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct AppConfig { $($fields)* }
+
+        #[derive(Deserialize)]
+        #[serde(remote = "AppConfig", rename_all = "camelCase")]
+        struct ConfigInput { $($fields)* }
+    };
+}
+app_config! {
     #[serde(default)]
     pub backup: crate::backup::BackupSettings,
     #[serde(default)]
@@ -1494,6 +1783,10 @@ pub struct AppConfig {
     pub welcome: WelcomeConfig,
     #[serde(default)]
     pub tts: TtsConfig,
+    #[serde(default)]
+    pub mascot: MascotConfig,
+    #[serde(default)]
+    pub live2d: Live2dConfig,
     #[serde(default)]
     pub moderation: ModerationConfig,
     #[serde(default)]
@@ -1520,6 +1813,97 @@ pub struct AppConfig {
     pub sound_effects: crate::sound_effects::SoundEffectsConfig,
 }
 
+
+impl<'de> Deserialize<'de> for AppConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::decode(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl AppConfig {
+    fn decode(mut value: serde_json::Value) -> Result<Self, String> {
+        use serde_json::json;
+        Self::validate_seika(&mut value, false)?;
+        // serde の struct は配列も受理するため、固定マップと行は先に検査する。
+        for (section, map) in [("mascot", "characters"), ("live2d", "modelIds")] {
+            if value.get(section).is_some_and(|v| !v.is_object()) {
+                return Err(section.into());
+            }
+            if value[section].get(map).is_some_and(|v| !v.is_object()) {
+                return Err(format!("{section}.{map}"));
+            }
+        }
+        let mascot = &value["mascot"];
+        for key in ["zundamon", "metan", "tsumugi", "yukari"] {
+            if mascot["characters"]
+                .get(key)
+                .is_some_and(|v| !v.is_object())
+            {
+                return Err(format!("mascot.characters.{key}"));
+            }
+        }
+        for key in ["repeatMode", "reactionMode"] {
+            if mascot.get(key).is_some_and(|v| !v.is_string()) {
+                return Err(format!("mascot.{key}"));
+            }
+        }
+        let legacy_rows = mascot.get("characters").is_none();
+        let legacy_model = if value["live2d"].get("modelIds").is_none() {
+            value["live2d"]["modelId"]
+                .as_str()
+                .and_then(normalize_live2d_model_id)
+        } else {
+            None
+        };
+        if legacy_rows || legacy_model.is_some() {
+            let legacy = match mascot.get("character") {
+                None => MascotCharacter::Off,
+                Some(v) if v.is_string() => {
+                    MascotCharacter::deserialize(v).map_err(|_| "mascot.character")?
+                }
+                _ => return Err("mascot.character".into()),
+            };
+            let id = match legacy {
+                MascotCharacter::Off => None,
+                MascotCharacter::Zundamon => Some(MascotId::Zundamon),
+                MascotCharacter::Metan => Some(MascotId::Metan),
+                MascotCharacter::Tsumugi => Some(MascotId::Tsumugi),
+            };
+            if legacy_rows && value.get("mascot").is_some() {
+                let flag = |name: &str, default| {
+                    mascot.get(name).map_or(Ok(default), |v| {
+                        v.as_bool().ok_or_else(|| format!("mascot.{name}"))
+                    })
+                };
+                let slot = MascotSlotConfig {
+                    tts_backend: None,
+                    enabled: id.is_some(),
+                    show_on_startup: flag("showOnStartup", false)?,
+                    always_on_top: flag("alwaysOnTop", true)?,
+                    flip_x: false,
+                    voicevox_speaker_id: None,
+                    assistant_seika_cid: None,
+                };
+                let mut rows = MascotCharacters::default();
+                for key in MascotId::ALL {
+                    if key == id.unwrap_or(MascotId::Zundamon) {
+                        rows[key] = slot;
+                    }
+                }
+                value["mascot"]["characters"] = json!(rows);
+            }
+            if let Some(model) = legacy_model {
+                let mut models = MascotModelIds::default();
+                models[id.unwrap_or(MascotId::Zundamon)] = Some(model);
+                value["live2d"]["modelIds"] = json!(models);
+            }
+        }
+        let mut track = serde_path_to_error::Track::new();
+        ConfigInput::deserialize(serde_path_to_error::Deserializer::new(value, &mut track))
+            .map_err(|_| config_error_path(&track.path()))
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
@@ -1544,7 +1928,18 @@ impl Default for AppConfig {
             x_post: XPostConfig::default(),
             twitcasting: TwitcastingConfig::default(),
             sound_effects: Default::default(),
+            mascot: Default::default(),
+            live2d: Default::default(),
         }
+    }
+}
+
+#[derive(Debug)]
+struct ConfigFieldError(String);
+
+impl std::fmt::Display for ConfigFieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -1603,17 +1998,26 @@ impl AppConfig {
         let text = reset_loaded_obs_port_outside_u16(text);
         // serde の文面は不正な値をそのまま含む(トークン等が紛れうる)ので、項目と位置だけ出す。
         let mut deserializer = serde_json::Deserializer::from_str(&text);
-        let mut cfg: AppConfig =
-            serde_path_to_error::deserialize(&mut deserializer)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "設定ファイル解析失敗 {}: 項目 {} ({} 行 {} 列)",
-                        path.display(),
-                        config_error_path(e.path()),
-                        e.inner().line(),
-                        e.inner().column()
-                    )
-                })?;
+        let value = serde_json::Value::deserialize(&mut deserializer).map_err(|e| {
+            anyhow::anyhow!(
+                "設定ファイル解析失敗 {}: JSON が不正です ({} 行 {} 列)",
+                path.display(),
+                e.line(),
+                e.column()
+            )
+        })?;
+        let mut cfg = Self::decode(value).map_err(|field| {
+            // 移行用 Value は位置を持たない。失敗時だけ元の JSON から行・列を取得する。
+            let location = ConfigInput::deserialize(&mut serde_json::Deserializer::from_str(&text))
+                .err()
+                .map(|e| format!(" ({} 行 {} 列)", e.line(), e.column()))
+                .unwrap_or_default();
+            let message = format!(
+                "設定ファイル解析失敗 {}: 項目 {field}{location}",
+                path.display()
+            );
+            anyhow::Error::msg(ConfigFieldError(field)).context(message)
+        })?;
         deserializer.end().map_err(|e| {
             anyhow::anyhow!(
                 "設定ファイル解析失敗 {}: JSON の末尾が不正です ({} 行 {} 列)",
@@ -1628,10 +2032,14 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    pub fn load_or_preserve(dir: &Path) -> Self {
+        Self::load_with_outcome(dir).0
+    }
+
     /// 起動時のロード。失敗したら元ファイルを `config.json.broken-<unix-ms>` へ複製してから既定値で続行する
     /// (次の保存で上書きされ、チャンネルや資格情報を失わないため)。既存の退避ファイルは上書きしない。
     /// 戻り値は退避したか・保存を止めたか(起動側で利用者に知らせる)。
-    pub fn load_or_preserve(dir: &Path) -> (AppConfig, ConfigLoadOutcome) {
+    pub(crate) fn load_with_outcome(dir: &Path) -> (AppConfig, ConfigLoadOutcome) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -1645,7 +2053,20 @@ impl AppConfig {
             Err(e) => e,
         };
         let path = Self::path_in(dir);
-        match preserve_broken_config(&path, now_ms) {
+        // マスコット設定の形式エラーは次の起動で再度読み込まない。
+        // 既存の破損 JSON 等は従来どおり元ファイルも残す。
+        let quarantine = e
+            .downcast_ref::<ConfigFieldError>()
+            .is_some_and(|field| matches!(field.0.split('.').next(), Some("mascot" | "live2d")));
+        match preserve_broken_config(&path, now_ms).and_then(|backup| {
+            if quarantine {
+                if std::fs::read(&path)? != std::fs::read(&backup)? {
+                    return Err(std::io::Error::other("設定ファイルが変更されました"));
+                }
+                std::fs::remove_file(&path)?;
+            }
+            Ok(backup)
+        }) {
             Ok(backup) => {
                 prune_broken_backups(&path, &backup);
                 tracing::warn!(
@@ -1674,9 +2095,13 @@ impl AppConfig {
     }
 
     /// IPC の入力値はエラー文に含めない。
-    pub(crate) fn from_config_update(value: serde_json::Value) -> Result<Self, String> {
-        let config: Self = serde_path_to_error::deserialize(value).map_err(|e| {
-            format!("設定の形式が不正です (項目 {})", config_error_path(e.path()))
+    pub(crate) fn from_config_update(mut value: serde_json::Value) -> Result<Self, String> {
+        Self::validate_seika(&mut value,true)?;
+        if value.pointer("/tts/options/masterVolume").is_some_and(|v| !v.is_number()) {
+            return Err("設定の形式が不正です (項目 tts.options.masterVolume)".into());
+        }
+        let config = Self::decode(value).map_err(|field| {
+            format!("設定の形式が不正です (項目 {field})")
         })?;
         if config.tts.options.dictionary.len() > MAX_TTS_DICTIONARY_ENTRIES {
             return Err(TTS_DICTIONARY_ENTRY_LIMIT_ERROR.into());
@@ -1690,6 +2115,10 @@ impl AppConfig {
         self.obs.normalize();
         self.log.normalize();
         self.tts.options.normalize();
+        for id in MascotId::ALL {
+            let model = &mut self.live2d.model_ids[id];
+            *model = model.as_deref().and_then(normalize_live2d_model_id);
+        }
         self.x_post.normalize();
         self.twitcasting.normalize();
         self.sound_effects.normalize();
@@ -1714,12 +2143,32 @@ impl AppConfig {
     /// クレート内では `commit_config` だけが呼ぶ(revision を進めない保存を作らない。lib.rs の
     /// `every_config_write_goes_through_commit_config` で検査)。受け入れテストが使うので公開している。
     pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        self.save_inner(dir, false)
+    }
+
+    fn save_inner(&self, dir: &Path, channels_only: bool) -> anyhow::Result<()> {
         ensure_save_allowed(dir)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| anyhow::anyhow!("設定ディレクトリ作成失敗 {}: {e}", dir.display()))?;
         let path = Self::path_in(dir);
         let tmp_path = dir.join("config.json.tmp");
-        let text = serde_json::to_string_pretty(self)?;
+        // IPC・バックアップと同じ JSON 数値表現に揃える（特に f32）。
+        let mut output = serde_json::to_value(self)?;
+        // 枠の個別保存で無関係な TTS の既定値・数値表現を変えない。
+        // 読込後に別の値へ変更されたファイルの設定は取り込まない。
+        if channels_only {
+            if let Some(raw) = std::fs::read(&path).ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|mut root| root.get_mut("tts").map(serde_json::Value::take))
+                .filter(|raw| {
+                    AppConfig::decode(serde_json::json!({"tts":raw}))
+                        .is_ok_and(|cfg| cfg.tts == self.tts)
+                })
+            {
+                output["tts"] = raw;
+            }
+        }
+        let text = serde_json::to_string_pretty(&output)?;
         {
             let mut f = File::create(&tmp_path)
                 .map_err(|e| anyhow::anyhow!("設定一時ファイル作成失敗 {}: {e}", tmp_path.display()))?;
@@ -1763,13 +2212,24 @@ pub fn commit_config(
     revision: &AtomicU64,
     tx: &tokio::sync::watch::Sender<AppConfig>,
     current: &mut AppConfig,
-    next: AppConfig,
+    mut next: AppConfig,
     base_revision: Option<u64>,
 ) -> Result<u64, ConfigCommitError> {
     if base_revision.is_some_and(|base| base != revision.load(Ordering::SeqCst)) {
         return Err(ConfigCommitError::Stale);
     }
-    next.save(dir).map_err(ConfigCommitError::Save)?;
+    next.normalize_all();
+    let channels_only = current.channels != next.channels && {
+        let mut scoped = current.clone();
+        scoped.channels.clone_from(&next.channels);
+        scoped == next
+    };
+    if channels_only {
+        next.save_inner(dir, true)
+    } else {
+        next.save(dir)
+    }
+    .map_err(ConfigCommitError::Save)?;
     *current = next;
     tx.send_replace(current.clone());
     Ok(revision.fetch_add(1, Ordering::SeqCst) + 1)
@@ -1948,6 +2408,24 @@ fn default_welcome_count() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn youtube_post_orientation_defaults_and_round_trips() {
+        use YoutubePostOrientation::*;
+        for (json, expected) in [
+            ("{}", Horizontal),
+            (r#"{"youtubeOrientation":"future"}"#, Horizontal),
+            (r#"{"youtubeOrientation":true}"#, Horizontal),
+            (r#"{"youtubeOrientation":null}"#, Horizontal),
+            (r#"{"youtubeOrientation":"vertical"}"#, Vertical),
+            (r#"{"youtubeOrientation":"both"}"#, Both),
+        ] {
+            let config: XPostConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.youtube_orientation, expected);
+            let value = serde_json::to_value(config).unwrap();
+            assert_eq!(value["youtubeOrientation"], serde_json::json!(expected));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2227,14 +2705,22 @@ mod tests {
                 count: 16,
             },
             tts: TtsConfig {
+                enabled:true,
                 backend: TtsBackendKind::Voicevox,
                 options: TtsOptions {
+                    assistant_seika_url: crate::tts::seika::default_url(),
+                    assistant_seika_username: crate::tts::seika::default_user(),
+                    assistant_seika_effects: Default::default(),
+                    assistant_seika_cid: None,
                     bouyomi_host: "192.0.2.10".to_string(),
                     bouyomi_port: 50002,
                     bouyomi_speed: 90,
+                    master_volume: Some(0.5),
                     bouyomi_volume: 80,
                     bouyomi_tone: 70,
                     bouyomi_voice: 2,
+                    assistant_seika_path: String::new(),
+                    voiceroid2_path: String::new(),
                     bouyomi_path: r"C:\BouyomiChan\BouyomiChan.exe".to_string(),
                     bouyomi_launch_elevated: false,
                     voicevox_url: "http://127.0.0.1:50022".to_string(),
@@ -2250,6 +2736,7 @@ mod tests {
                     skip_commands: false,
                     omit_url: false,
                     strip_emoji: false,
+                    zundamon_style: true,
                     max_length: 280,
                     dictionary: vec![
                         TtsDictEntry {
@@ -2264,6 +2751,7 @@ mod tests {
                         },
                     ],
                     voicevox_engine: VoicevoxEngineKind::default(),
+                    voicevox_auto_launch: false,
                     voicevox_params: VoicevoxParams::default(),
                     auto_speed: TtsAutoSpeed::default(),
                     queue: TtsQueueLimits::default(),
@@ -2290,6 +2778,7 @@ mod tests {
                 max: 32,
             },
             credentials: CredentialsConfig {
+                assistant_seika_password: String::new(),
                 twitch_oauth: "oauth:test-token".to_string(),
                 twitch_username: "FastCommentBot".to_string(),
                 twitch_client_id: "twitch-client-id".to_string(),
@@ -2316,6 +2805,8 @@ mod tests {
             x_post: XPostConfig::default(),
             twitcasting: TwitcastingConfig::default(),
             sound_effects: Default::default(),
+            mascot: Default::default(),
+            live2d: Default::default(),
         };
 
         let text = serde_json::to_string(&cfg).expect("serialize AppConfig");
@@ -2555,6 +3046,7 @@ mod tests {
         assert_eq!(cfg.tts.options.bouyomi_path, "");
         assert_eq!(cfg.tts.options.voicevox_url, default_voicevox_url());
         assert_eq!(cfg.tts.options.voicevox_url, "http://127.0.0.1:50021");
+        assert!(cfg.tts.options.voicevox_auto_launch);
         assert_eq!(cfg.tts.options.voicevox_speaker, default_voicevox_speaker());
         assert_eq!(cfg.tts.options.voicevox_speaker, 1);
         assert_eq!(cfg.tts.options.web_speech_rate, default_web_speech_rate());
@@ -2729,6 +3221,214 @@ mod tests {
     }
 
     #[test]
+    fn mascot_and_live2d_default_in_legacy_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(AppConfig::path_in(dir.path()), r#"{"channels":[]}"#).unwrap();
+        let config = AppConfig::load(dir.path()).unwrap();
+        for id in MascotId::ALL {
+            let slot = config.mascot.characters[id];
+            assert!(!slot.enabled && !slot.show_on_startup && slot.always_on_top);
+            assert_eq!(slot.voicevox_speaker_id, None);
+            assert_eq!(config.live2d.model_ids[id], None);
+        }
+        assert_eq!(config.tts.options.voicevox_speaker, 1);
+    }
+
+    #[test]
+    fn mascot_and_live2d_roundtrip_with_camel_case_keys() {
+        let json = serde_json::json!({
+            "mascot": { "character": "zundamon", "showOnStartup": true, "alwaysOnTop": false },
+            "live2d": { "modelId": " 550E8400-E29B-41D4-A716-446655440000 " }
+        });
+        let config = AppConfig::from_config_update(json.clone()).unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            saved["mascot"]["characters"]["zundamon"],
+            serde_json::json!({"enabled":true,"showOnStartup":true,"alwaysOnTop":false,"flipX":false})
+        );
+        assert_eq!(saved["mascot"].as_object().unwrap().len(), 4);
+        assert_eq!(saved["mascot"]["expressionsEnabled"], true);
+        assert!(saved["live2d"].get("modelId").is_none());
+        assert_eq!(
+            saved["live2d"]["modelIds"]["zundamon"],
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(serde_json::from_value::<AppConfig>(saved).unwrap(), config);
+    }
+
+    #[test]
+    fn mascot_flip_defaults_without_rewriting_and_reports_invalid_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppConfig::path_in(dir.path());
+        for input in [r#"{"mascot":{"character":"metan"}}"#, r#"{"mascot":{"characters":{"metan":{}}}}"#] {
+            std::fs::write(&path, input).unwrap();
+            let config = AppConfig::load(dir.path()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+            assert!(MascotId::ALL.iter().all(|&id| !config.mascot.characters[id].flip_x));
+        }
+        for key in ["zundamon", "metan", "tsumugi"] {
+            for bad in [serde_json::json!("true"), serde_json::Value::Null] {
+                let error = AppConfig::from_config_update(serde_json::json!({
+                    "mascot": {"characters": {(key): {"flipX": bad}}}
+                })).unwrap_err();
+                assert!(error.contains(&format!("mascot.characters.{key}.flipX")), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn mascot_expressions_default_on_and_roundtrip_off() {
+        assert!(AppConfig::default().mascot.expressions_enabled);
+        let mut config = AppConfig::from_config_update(serde_json::json!({
+            "mascot": {"characters": {}}
+        })).unwrap();
+        assert!(config.mascot.expressions_enabled);
+        config.mascot.expressions_enabled = false;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["mascot"]["expressionsEnabled"], false);
+        assert_eq!(AppConfig::from_config_update(saved).unwrap(), config);
+    }
+
+    #[test]
+    fn mascot_characters_roundtrip() {
+        for (key, character) in [("metan", MascotId::Metan), ("tsumugi", MascotId::Tsumugi)] {
+            let json = serde_json::json!({ "character": key });
+            let config: AppConfig =
+                serde_json::from_value(serde_json::json!({"mascot":json})).unwrap();
+            assert!(config.mascot.characters[character].enabled);
+            assert_eq!(
+                serde_json::to_value(config).unwrap()["mascot"]["characters"][key]["enabled"],
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn mascot_voicevox_speaker_roundtrips_zero_and_accepts_null() {
+        let config = AppConfig::from_config_update(serde_json::json!({
+            "mascot": { "characters": {
+                "zundamon": { "voicevoxSpeakerId": 0 },
+                "metan": { "voicevoxSpeakerId": null }
+            } }
+        })).unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        let characters = &saved["mascot"]["characters"];
+        assert_eq!(characters["zundamon"]["voicevoxSpeakerId"], 0);
+        assert!(characters["metan"].get("voicevoxSpeakerId").is_none());
+        assert_eq!(serde_json::from_value::<AppConfig>(saved).unwrap(), config);
+    }
+
+    #[test]
+    fn invalid_live2d_model_ids_are_cleared() {
+        for model_id in [
+            serde_json::json!("../model"),
+            serde_json::json!(42),
+            serde_json::Value::Null,
+        ] {
+            let mut config = AppConfig::from_config_update(serde_json::json!({
+                "live2d": { "modelId": model_id }
+            }))
+            .unwrap();
+            assert_eq!(config.live2d.model_ids, MascotModelIds::default());
+            config.live2d.model_ids.metan = Some("invalid".into());
+            config.normalize_all();
+            assert_eq!(config.live2d.model_ids, MascotModelIds::default());
+        }
+    }
+
+    #[test]
+    fn legacy_volume_survives_load_and_unrelated_save_before_explicit_adjustment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppConfig::path_in(dir.path());
+        let legacy = r#"{"tts":{"options":{"webSpeechVolume":0.6,"bouyomiVolume":-1}}}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let mut cfg = AppConfig::load(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        cfg.ui.notify_sound = !cfg.ui.notify_sound;
+        cfg.save(dir.path()).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("masterVolume"));
+        let mut cfg = AppConfig::load(dir.path()).unwrap();
+        assert_eq!(cfg.tts.options.web_speech_volume, 0.6);
+        assert_eq!(cfg.tts.options.bouyomi_packet_volume(), -1);
+        cfg.tts.options.master_volume = Some(1.0);
+        cfg.save(dir.path()).unwrap();
+        let opt = AppConfig::load(dir.path()).unwrap().tts.options;
+        assert_eq!(opt.bouyomi_volume, -1);
+        assert_eq!(opt.bouyomi_packet_volume(), 100);
+    }
+
+    #[test]
+    fn bouyomi_volume_rounds_half_up_at_every_slider_step() {
+        let mut options = TtsOptions::default();
+        options.bouyomi_volume = 50;
+        options.master_volume = Some(0.53);
+        assert_eq!(options.bouyomi_packet_volume(), 27);
+        for base in 0..=100 {
+            options.bouyomi_volume = base;
+            for percent in 0..=100 {
+                options.master_volume = Some(f32::from(percent) / 100.0);
+                assert_eq!(options.bouyomi_packet_volume(), (base * percent + 50) / 100);
+            }
+        }
+    }
+
+    #[test]
+    fn bouyomi_volume_rounds_decimal_half_steps() {
+        let mut options = TtsOptions::default();
+        for (base, master, expected) in [
+            (100, 0.005, 1),
+            (100, 0.0049999994, 0),
+            (100, 0.145, 15),
+            (50, 0.29, 15),
+            (100, -0.005, 0),
+            (100, 1.005, 100),
+        ] {
+            options.bouyomi_volume = base;
+            options.master_volume = Some(master);
+            assert_eq!(options.bouyomi_packet_volume(), expected, "{base} × {master}");
+        }
+    }
+
+    #[test]
+    fn master_volume_preserves_legacy_defaults_and_normalizes_explicit_values() {
+        for raw in [r#"{}"#, r#"{"masterVolume":null}"#] {
+            let mut opt: TtsOptions = serde_json::from_str(raw).unwrap();
+            opt.normalize();
+            assert_eq!(opt.bouyomi_packet_volume(), -1);
+            assert!(serde_json::to_value(opt).unwrap().get("masterVolume").is_none());
+        }
+        for raw in [r#"{"masterVolume":"1"}"#, r#"{"masterVolume":NaN}"#] {
+            assert!(serde_json::from_str::<TtsOptions>(raw).is_err());
+        }
+        let mut opt = TtsOptions::default();
+        for (input, expected) in [(-0.2, Some(0.0)), (1.2, Some(1.0)), (f32::NAN, None), (f32::INFINITY, None)] {
+            opt.master_volume = Some(input);
+            opt.normalize();
+            assert_eq!(opt.master_volume, expected);
+        }
+    }
+
+    #[test]
+    fn tts_zundamon_style_defaults_off_for_legacy_options() {
+        let legacy: TtsOptions = serde_json::from_str(r#"{"readName":false}"#).unwrap();
+        assert!(!legacy.zundamon_style);
+        assert!(!TtsOptions::default().zundamon_style);
+    }
+
+    #[test]
+    fn tts_zundamon_style_roundtrips_both_values() {
+        for zundamon_style in [false, true] {
+            let options = TtsOptions {
+                zundamon_style,
+                ..TtsOptions::default()
+            };
+            let json = serde_json::to_value(&options).unwrap();
+            assert_eq!(json["zundamonStyle"].as_bool(), Some(zundamon_style));
+            assert_eq!(serde_json::from_value::<TtsOptions>(json).unwrap(), options);
+        }
+    }
+
+    #[test]
     fn tts_dictionary_defaults_and_roundtrips() {
         let legacy: TtsOptions = serde_json::from_str(
             r#"{
@@ -2770,13 +3470,16 @@ mod tests {
 
     #[test]
     fn tts_extended_options_roundtrip_and_partial_kind_defaults() {
-        let options: TtsOptions = serde_json::from_str(r#"{
+        let options: TtsOptions = serde_json::from_str(
+            r#"{
             "nameFormat": "{name} ({rawName}) {label}",
             "excludeUsers": ["*bot", "User"],
             "readKinds": {"superChat": false, "system": false},
             "skipCommands": true,
             "dictionary": [{"from": "(hello)", "to": "$1!", "regex": true}]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         assert_eq!(options.name_format, "{name} ({rawName}) {label}");
         assert_eq!(options.exclude_users, vec!["*bot", "User"]);
         assert!(!options.read_kinds.super_chat);
@@ -3152,6 +3855,20 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn local_speech_paths_roundtrip() {
+        let mut o: TtsOptions = serde_json::from_str("{}").unwrap();
+        assert!(o.assistant_seika_path.is_empty() && o.voiceroid2_path.is_empty());
+        o.assistant_seika_path = r"  C:\音 声\local.exe  ".into();
+        o.voiceroid2_path = "  ".into();
+        o.normalize();
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["assistantSeikaPath"], r"C:\音 声\local.exe");
+        assert_eq!(json["voiceroid2Path"], "");
+        assert_eq!(serde_json::from_value::<TtsOptions>(json).unwrap(), o);
+        assert!(!format!("{o:?}").contains("local.exe"));
     }
 
     #[test]
@@ -3664,5 +4381,102 @@ mod tests {
         assert_eq!(serde_json::to_string(&ChannelOverrides::default()).unwrap(), "{}");
         let old: ChannelOverrides = serde_json::from_str(r#"{"ttsEnabled":false}"#).unwrap();
         assert_eq!(old.sound_enabled, None);
+    }
+}
+
+impl AppConfig {
+    pub(crate) fn validate_seika(data: &mut serde_json::Value, strict: bool) -> Result<(), String> {
+        use crate::tts::seika;
+        use serde_json::Value;
+        let cid = |v: &Value, path: String| -> Result<(), String> {
+            if !v.is_null() && !v.as_u64().is_some_and(|n| n <= u32::MAX as u64) {
+                return Err(path);
+            }
+            Ok(())
+        };
+        for id in ["zundamon", "metan", "tsumugi", "yukari"] {
+            if let Some(row) = data
+                .pointer_mut(&format!("/mascot/characters/{id}"))
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(v) = row.get("ttsBackend").filter(|v| !v.is_null()) {
+                    if TtsBackendKind::engine(v).is_none() {
+                        return Err(format!("mascot.characters.{id}.ttsBackend"));
+                    }
+                }
+                let wrong = if id == "yukari" {
+                    "voicevoxSpeakerId"
+                } else {
+                    "assistantSeikaCid"
+                };
+                if row.remove(wrong).is_some_and(|v| !v.is_null()) && strict {
+                    return Err(format!("mascot.characters.{id}.{wrong}"));
+                }
+                if let Some(v) = row.get("assistantSeikaCid") {
+                    cid(v, format!("mascot.characters.{id}.assistantSeikaCid"))?
+                }
+            }
+        }
+        for (i, ch) in data["channels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            cid(
+                &ch["overrides"]["ttsVoice"]["assistantSeikaCid"],
+                format!("channels.{i}.overrides.ttsVoice.assistantSeikaCid"),
+            )?;
+        }
+        if let Some(p) = data.pointer("/credentials/assistantSeikaPassword") {
+            if !p.as_str().is_some_and(seika::valid_password) {
+                return Err("credentials.assistantSeikaPassword".into());
+            }
+        }
+        if let Some(o) = data.pointer_mut("/tts/options") {
+            cid(
+                &o["assistantSeikaCid"],
+                "tts.options.assistantSeikaCid".into(),
+            )?;
+            for (key, normalize) in [
+                (
+                    "assistantSeikaUrl",
+                    seika::origin as fn(&str) -> Option<String>,
+                ),
+                ("assistantSeikaUsername", seika::username),
+            ] {
+                if let Some(v) = o.get_mut(key) {
+                    *v = Value::String(
+                        v.as_str()
+                            .and_then(normalize)
+                            .ok_or_else(|| format!("tts.options.{key}"))?,
+                    )
+                }
+            }
+            if let Some(v) = o.get_mut("assistantSeikaEffects") {
+                let map = v
+                    .as_object_mut()
+                    .ok_or("tts.options.assistantSeikaEffects")?;
+                map.retain(|k, v| {
+                    matches!(k.as_str(), "speed" | "volume" | "pitch" | "intonation")
+                        && !v.is_null()
+                });
+                for (k, v) in map {
+                    if !v
+                        .as_f64()
+                        .is_some_and(|x| x.is_finite() && x >= 0. && (k != "speed" || x > 0.))
+                    {
+                        return Err(format!("tts.options.assistantSeikaEffects.{k}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_ui(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.credentials.assistant_seika_password.clear();
+        cfg
     }
 }

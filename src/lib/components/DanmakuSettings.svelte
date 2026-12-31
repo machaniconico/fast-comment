@@ -1,35 +1,13 @@
 <script lang="ts">
-  import { emit } from '@tauri-apps/api/event';
-  import {
-    clampDanmakuSettings,
-    DANMAKU_DEFAULTS,
-    DANMAKU_SETTINGS_EVENT,
-    loadDanmakuSettings,
-    saveDanmakuSettings,
-  } from '../danmaku';
-
-  let s = $state(loadDanmakuSettings());
+  import { draft } from '../settingsDraft.svelte';
+  import { DANMAKU_DEFAULTS } from '../danmaku';
+  let s = $derived({ ...draft.danmaku });
 
   function toNumber(event: Event): number {
     return Number((event.currentTarget as HTMLInputElement).value);
   }
 
-  async function apply() {
-    const next = clampDanmakuSettings(s);
-    s = next;
-    saveDanmakuSettings(next);
-
-    const isTauri =
-      typeof window !== 'undefined' &&
-      !!(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
-    if (isTauri) {
-      try {
-        await emit(DANMAKU_SETTINGS_EVENT, next);
-      } catch (e) {
-        console.warn('[danmaku] settings emit failed', e);
-      }
-    }
-  }
+  function apply() { draft.setDanmaku(s); }
 
   function onFontSizeInput(event: Event) {
     s.fontSize = toNumber(event);

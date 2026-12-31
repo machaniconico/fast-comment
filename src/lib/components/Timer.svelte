@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { draft } from '../settingsDraft.svelte';
   import { controlTimer, getConfig, getObsTimerUrl } from '../ipc';
   import type { TimerSnapshot } from '../ipc';
 
@@ -61,7 +62,7 @@
 
   async function initialize() {
     try {
-      const config = await getConfig();
+      const config = draft.effective ?? await getConfig();
       if (config?.timer) {
         setInputDuration(config.timer.defaultDurationSec || DEFAULT_DURATION_SEC);
         snapshot = {
@@ -99,6 +100,10 @@
         const parsed = JSON.parse(String(event.data)) as unknown;
         if (!isRecord(parsed)) return;
         const next = normalizeSnapshot(parsed);
+        if (next.state === 'idle' && draft.effective?.timer) {
+          next.durationSec = draft.effective.timer.defaultDurationSec;
+          next.mode = draft.effective.timer.mode === 'elapsed' ? 'elapsed' : 'countdown';
+        }
         snapshot = next;
         if (next.durationSec > 0 && next.state === 'idle') setInputDuration(next.durationSec);
       } catch {
@@ -146,6 +151,7 @@
     actionError = '';
     actionMsg = '';
     try {
+      if (action === 'reset' || action === 'start') await draft.flush(false);
       await controlTimer(action, durationSec);
       snapshot = optimisticSnapshot(action, durationSec);
       actionMsg = actionMessage(action);

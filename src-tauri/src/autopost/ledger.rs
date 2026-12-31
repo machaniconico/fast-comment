@@ -33,6 +33,10 @@ pub struct LedgerEntry {
     pub platform: Platform,
     pub stream_id: String,
     pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<crate::model::StreamOrientation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     pub state: LedgerState,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +253,8 @@ mod tests {
             platform: Platform::Youtube,
             stream_id: index.to_string(),
             channel: "my-channel".into(),
+            orientation: None,
+            started_at_ms: None,
             state,
             at_ms: index,
             tweet_id: None,

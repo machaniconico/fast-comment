@@ -1,0 +1,3 @@
+# Keep whitespace checks compatible with these CRLF source files.
+src-tauri/src/tts/mod.rs whitespace=cr-at-eol
+src-tauri/src/moderation.rs whitespace=cr-at-eol

@@ -9,6 +9,7 @@ function harness(opts = {}) {
       src: '', onended: null, onerror: null, paused: false, played: 0,
       play() {
         this.played++;
+        this.atPlay = this.volume;
         if (opts.playReject) return Promise.reject(new Error('x'));
         if (opts.playPending) return new Promise((resolve, reject) => { this.resolvePlay = resolve; this.rejectPlay = reject; });
         return Promise.resolve();
@@ -129,4 +130,83 @@ test('onPlayError is called on play() reject and error event, not on normal end'
   assert.equal(errors.length, 1);
   h2.made[1].onerror(new Error('decode'));
   assert.equal(errors.length, 2);
+});
+
+test('reports FIFO playback, buffering, resume and cancellation using the current ID', () => {
+  const h = harness();
+  const events = [];
+  const p = createTtsAudioPlayer(() => Object.assign(h.create(), {
+    currentTime: 0, onplaying: null, onwaiting: null, onpause: null,
+  }), undefined, undefined, (event) => events.push(event));
+  const firstId = '550e8400-e29b-41d4-a716-446655440000';
+  const secondId = '550e8400-e29b-41d4-a716-446655440001';
+  const payload = (id) => ({ utteranceId: id, wavBase64: id, amplitudes: [20, 240] });
+  p.enqueue(payload(firstId));
+  p.enqueue({ utteranceId: secondId, wavBase64: 'B' });
+  const first = h.made[0];
+  first.onplaying();
+  first.onwaiting();
+  first.currentTime = 0.06;
+  first.onplaying();
+  const oldEnd = first.onended;
+  oldEnd();
+  const second = h.made[1];
+  second.onplaying();
+  oldEnd();
+  second.onpause();
+  const stalePlaying = second.onplaying;
+  p.enqueue(payload('C'));
+  p.cancel();
+  stalePlaying();
+  assert.equal(second.paused, true);
+  assert.equal(p.pending, 0);
+  assert.equal(h.made.length, 2);
+  assert.deepEqual(events, [
+    { utteranceId: firstId, status: 'waiting' },
+    { utteranceId: firstId, status: 'playing', positionMs: 0 },
+    { utteranceId: firstId, status: 'waiting' },
+    { utteranceId: firstId, status: 'playing', positionMs: 60 },
+    { utteranceId: firstId, status: 'ended' },
+    { utteranceId: secondId, status: 'waiting' },
+    { utteranceId: secondId, status: 'playing', positionMs: 0 },
+    { utteranceId: secondId, status: 'waiting' },
+    { utteranceId: secondId, status: 'canceled' },
+  ]);
+});
+
+test('reports a rejected play for its ID and plays the next legacy string', async () => {
+  const h = harness({ playPending: true });
+  const events = [];
+  const p = createTtsAudioPlayer(h.create, undefined, undefined, (event) => events.push(event));
+  p.enqueue({ utteranceId: 'failed', wavBase64: 'A' });
+  p.enqueue('B');
+  h.made[0].rejectPlay(new Error('blocked'));
+  await tick();
+  assert.equal(h.made[1].src, 'data:audio/wav;base64,B');
+  assert.deepEqual(events, [
+    { utteranceId: 'failed', status: 'waiting' },
+    { utteranceId: 'failed', status: 'error' },
+  ]);
+});
+
+test('master volume updates the playing WAV and the next WAV before play without restarting', () => {
+  const h = harness();
+  const player = createTtsAudioPlayer(h.create);
+  player.setVolume(0.25);
+  player.enqueue('a');
+  assert.equal(h.made[0].atPlay, 0.25);
+  for (const [input, expected] of [[0.5, 0.5], [-0.2, 0], [1.2, 1], [0, 0], [1, 1]]) {
+    const current = h.made.at(-1);
+    player.enqueue('b');
+    player.setVolume(input);
+    for (const bad of [NaN, Infinity, '0.9', null]) player.setVolume(bad);
+    assert.equal(current.volume, expected);
+    assert.equal(current.played, 1);
+    assert.equal(current.paused, false);
+    current.onended();
+    assert.equal(h.made.at(-1).atPlay, expected);
+  }
+  player.cancel();
+  player.setVolume(0);
+  assert.equal(h.made.at(-1).volume, 1);
 });

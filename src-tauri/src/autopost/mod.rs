@@ -364,6 +364,7 @@ mod tests {
 
     fn stream(id: &str) -> LiveStream {
         LiveStream {
+            orientation: Default::default(),
             platform: Platform::Twitch,
             channel_identifier: "mine".into(),
             stream_id: id.into(),

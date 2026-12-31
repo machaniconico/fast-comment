@@ -671,7 +671,7 @@
       {#each channels as ch (ch.platform + ':' + ch.identifier)}
         {@const key = chipKey(ch.platform, ch.identifier)}
         {@const status = channelStatus.get(key)}
-        {@const display = statusTitle(status) ?? titles.get(key) ?? ch.identifier}
+        {@const display = statusTitle(status) ?? titles.get(key) ?? ch.title ?? ch.identifier}
         {@const isLive = status?.live === true}
         {@const isIdle = status?.live === false}
         {@const notice = status?.notice ?? null}
@@ -691,7 +691,7 @@
         >
           <span class="chip-dot" aria-hidden="true"></span>
           {#if isLive}<span class="live-badge">LIVE</span>{/if}
-          <span class="chip-id">{bodyText}</span>
+          <button type="button" class="chip-id" aria-label={bodyText + ' の枠設定'} onclick={() => openOverrides(ch)}>{bodyText}</button>
           {#if chipBadge(ch)}<span class="chip-ov" title="この枠は読み上げません">{chipBadge(ch)}</span>{/if}
           <button
             type="button"
@@ -768,7 +768,7 @@
     {@const target = overridesFor}
     <ChannelOverridesDialog
       channel={target}
-      label={titles.get(chipKey(target.platform, target.identifier)) ?? target.identifier}
+      label={titles.get(chipKey(target.platform, target.identifier)) ?? target.title ?? target.identifier}
       onclose={() => (overridesFor = null)}
       onsaved={(commit) => (channels = applyChannelsSaved(channels, commit))}
     />
@@ -932,6 +932,12 @@
   }
 
   .chip-id {
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

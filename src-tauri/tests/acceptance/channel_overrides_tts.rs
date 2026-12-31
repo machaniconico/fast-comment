@@ -32,7 +32,7 @@ fn listener(muted: bool, voice: Option<TtsVoiceOverride>) -> ListenerInfo {
 }
 
 fn channel_voice(vv: Option<u32>, bouyomi: Option<i16>, web: Option<&str>) -> ChannelTtsVoice {
-    ChannelTtsVoice { voicevox_speaker: vv, bouyomi_voice: bouyomi, web_speech_voice: web.map(str::to_owned) }
+    ChannelTtsVoice { assistant_seika_cid: None, voicevox_speaker: vv, bouyomi_voice: bouyomi, web_speech_voice: web.map(str::to_owned) }
 }
 
 #[test]
