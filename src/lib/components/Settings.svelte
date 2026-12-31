@@ -4527,33 +4527,35 @@
 
   .engine, .tts-mascot-voices {
     min-width: 0;
-    margin: 12px 0;
-    padding: 12px;
+    margin: 6px 0;
+    padding: 8px 10px;
     border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
     border-radius: 6px;
   }
   .engine legend, .tts-mascot-voices legend { font-weight: 600; padding-inline: 8px; }
   .tts-compact {
-    font-size: 14px;
-    line-height: 1.5;
+    font-size: 12px;
+    line-height: 1.35;
     overflow-wrap: anywhere;
     color: var(--settings-select-text);
   }
   .tts-compact .field-row { gap: 8px; min-width: 0; }
-  .tts-compact label { min-width: 0; color: inherit; font-size: 14px; }
+  .tts-compact label { min-width: 0; color: inherit; font-size: 12px; }
   .settings[data-theme] .tts-compact :is(.hint, .hint-inline),
   .settings .tts-compact :is(.tts-probe-feedback, .tts-mascot-probe-status) {
-    font-size: 13px;
+    font-size: 11px;
     color: var(--settings-mascot-check-text, #ccc);
   }
-  .tts-compact :is(button,select,input:not([type=checkbox]),summary) {
-    min-height: 44px;
-    min-width: 44px;
+  .tts-compact :is(button,select,input:not([type=checkbox]):not([type=range]),summary) {
+    min-height: 28px;
+    min-width: 28px;
     max-width: 100%;
     box-sizing: border-box;
-    font-size: 14px;
+    font-size: 12px;
+    padding: 3px 7px;
   }
-  .settings .tts-compact :is(select,input:not([type=checkbox]),.copy-btn,.export-btn) {
+  .tts-compact button { padding: 3px 8px; }
+  .settings .tts-compact :is(select,input:not([type=checkbox]):not([type=range]),.copy-btn,.export-btn) {
     border: 1px solid color-mix(in srgb, var(--settings-select-text) 60%, transparent);
   }
   .settings .tts-compact :global(button:is(:disabled,[aria-disabled=true])) {
@@ -4571,19 +4573,20 @@
     scroll-margin-block: 8px;
   }
   .engine label:has(+ .chk), .engine-tabs button, .engine summary { cursor: pointer; }
-  .tts-compact .engine label:has(+ .chk) { display: flex; align-items: center; min-height: 44px; min-width: 44px; }
-  .engine summary { line-height: 44px; font-weight: 600; }
+  .tts-compact .engine label:has(+ .chk) { display: flex; align-items: center; min-height: 28px; min-width: 28px; }
+  .engine summary { line-height: 28px; font-weight: 600; }
   .engine h4 { margin: 12px 0 4px; color: inherit; }
   .engine-tabs {
     display: flex;
     flex-wrap: wrap;
     gap: 4px 8px;
-    margin-block: 16px 12px;
+    margin-block: 8px 6px;
+    padding: 3px 8px;
     border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent);
   }
   .engine-tabs button {
     font: inherit;
-    padding: 6px 8px;
+    padding: 3px 8px;
     color: inherit;
     background: transparent;
     border: 0;
@@ -4601,8 +4604,8 @@
   [data-tts-character] {
     display: grid;
     grid-template-columns: 8em repeat(2, minmax(0, 1fr)) 5.75em 5em;
-    gap: 8px;
-    padding-block: 8px;
+    gap: 6px;
+    padding-block: 4px;
     align-items: start;
   }
   [data-tts-character] + [data-tts-character] { border-top: 1px solid color-mix(in srgb,currentColor 22%,transparent); }
@@ -4610,8 +4613,8 @@
   [data-tts-character] label { display: grid; gap: 4px; grid-template-columns: minmax(0,1fr); }
   [data-tts-character] .hint { margin: 0; }
   .character-name, [data-tts-character] .tts-mascot-check, .tts-mascot-probe-status, .row-probe {
-    margin-top: 25px;
-    min-height: 44px;
+    margin-top: 19px;
+    min-height: 28px;
     display: flex;
     align-items: center;
     gap: 8px;

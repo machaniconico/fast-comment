@@ -653,7 +653,7 @@ test('settings_tts_assignment_is_keyboard_operable_at_320_and_460px', async ({ b
           const speak = seikaPanel(page).getByRole('button', { name: speakLabel })
           await tabTo(page, speak)
           const box = await speak.boundingBox()
-          expect(box?.height).toBeGreaterThanOrEqual(44)
+          expect(box?.height).toBeGreaterThanOrEqual(28)
           const errors = await page.evaluate(width => {
             const selectors = ['html', 'body', '.app', '#settings-tts']
             return selectors.flatMap(selector => [...document.querySelectorAll<HTMLElement>(selector)]
@@ -708,10 +708,23 @@ async function checkLayout(page: Page) {
   const small = await tts.locator('[role=tab], .tts-mascot-check, .tts-mascot-voices :is(select,button), summary:visible, [role=tabpanel] :is(button,input,select):visible')
     .evaluateAll(nodes => nodes.filter(el => {
       const rect = el.getBoundingClientRect()
-      return rect.width < 44 || rect.height < 44
+      return rect.width < 28 || rect.height < 28
     }).map(el => el.outerHTML.slice(0, 90)))
   expect(small).toEqual([])
 }
+
+test('settings_tts_master_volume_uses_the_full_native_slider_track_at_100_percent', async ({ page }) => {
+  await fixture(page)
+  await openSettings(page)
+  const volume = settings(page).getByRole('slider', { name: '読み上げ音量' })
+  await expect(volume).toBeVisible()
+  await expect(volume).toHaveValue('1')
+  await expect(volume).toHaveAttribute('aria-valuetext', '100%')
+  await expect(volume).toHaveCSS('padding-inline-start', '0px')
+  await expect(volume).toHaveCSS('padding-inline-end', '0px')
+  await expect(volume).toHaveCSS('border-inline-start-width', '0px')
+  await expect(volume).toHaveCSS('border-inline-end-width', '0px')
+})
 
 test('settings_tts_aligns_character_columns_at_1080px', async ({ browser }) => {
   for (const theme of ['light', 'dark'] as const) {

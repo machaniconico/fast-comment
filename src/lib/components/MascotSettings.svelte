@@ -6,6 +6,7 @@
     type Live2dStatus, type ModelSelection, type MascotConfig, type MascotSnapshot, type MascotId as Character
   } from '../ipc';
 
+  import { draft } from '../settingsDraft.svelte';
   import { names, slotBackend } from '../ttsEngines';
   import type { TtsBackend } from '../channelOverrides';
   const VOICEVOX_URL = 'https://voicevox.hiroshiba.jp/';
@@ -163,7 +164,10 @@
   }
 
   let setupPanel = $state<HTMLDivElement>();
+  let guideButton = $state<HTMLButtonElement>();
+  let openedFromGuide = false;
   async function toggleSetup(id: Character) {
+    if (setup !== id) openedFromGuide = id === 'yukari' && document.activeElement === guideButton;
     setup = setup === id ? null : id;
     yukariSetup = setup === 'yukari';
     path = '';
@@ -171,6 +175,7 @@
     if (setup && status === 'idle') void checkVoicevox();
     await tick();
     if (setup) setupPanel?.focus();
+    else if (openedFromGuide && guideButton?.isConnected && !guideButton.disabled) guideButton.focus();
     else document.getElementById('setup-' + id)?.focus();
   }
 
@@ -268,6 +273,13 @@
         <button type="button" id={'setup-' + id} aria-expanded={setup === id} disabled={busy}
           onclick={() => toggleSetup(id)}>{name} セットアップ</button>
       </div>
+      {#if id === 'yukari' && config.characters.yukari.enabled && !draft.seikaConfigured}
+        <div class="row seika-setup-hint">
+          <p>結月ゆかり（VOICEROID2）を使うには AssistantSeika の導入と HTTP パスワード設定が必要です。</p>
+          <button type="button" bind:this={guideButton} aria-expanded={setup === 'yukari'} disabled={busy}
+            onclick={() => toggleSetup('yukari')}>導入ガイドを開く</button>
+        </div>
+      {/if}
     </fieldset>
   {/each}
   {#if windowError}<p class="error" role="alert">{windowError}</p>{/if}
@@ -419,6 +431,7 @@
   legend { font-weight: 700; padding-right: 8px; }
   .slot .row + .row { margin-top: 6px; }
   .slot select { flex: 1 1 10rem; min-width: 0; }
+  .seika-setup-hint { font-size: 12px; overflow-wrap: anywhere; }
   .setup {
     border: 1px solid #4f5b55;
     border-radius: 8px;
