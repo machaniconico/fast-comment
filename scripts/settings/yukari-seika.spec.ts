@@ -16,7 +16,7 @@ async function calls(page: Page, command?: string): Promise<Invocation[]> {
   }, command)
 }
 
-async function fixture(page: Page, backend: Backend, enabled = true) {
+async function fixture(page: Page, backend: Backend, enabled = true, seikaConfigured = false) {
   const url = process.env.FAST_COMMENT_SETTINGS_FIXTURE_URL
   if (!url) throw new Error('FAST_COMMENT_SETTINGS_FIXTURE_URL must point to the settings browser fixture')
   const config = {
@@ -35,7 +35,7 @@ async function fixture(page: Page, backend: Backend, enabled = true) {
     channels: [{ key: 'youtube:fixture', platform: 'youtube', title: '受け入れ配信枠',
       overrides: { ttsVoice: { voicevoxSpeaker: 8, bouyomiVoice: 3, assistantSeikaCid: 0 } } }],
   }
-  await page.addInitScript(({ config, chars, model }) => {
+  await page.addInitScript(({ config, chars, model, seikaConfigured }) => {
     const win = window as any
     let revision = 1
     let epoch = 1
@@ -53,7 +53,7 @@ async function fixture(page: Page, backend: Backend, enabled = true) {
       ttsVoice: { voicevoxSpeaker: 8, bouyomiVoice: 3, webSpeechVoice: 'fixture-web', assistantSeikaCid: 0 },
     }
     const state = () => ({ config: structuredClone(config), revision, epoch,
-      previewSync: { epoch, seq }, warnings: [], protectedOAuth: [], assistantSeikaPasswordConfigured: false })
+      previewSync: { epoch, seq }, warnings: [], protectedOAuth: [], assistantSeikaPasswordConfigured: seikaConfigured })
     const snapshot = (character: typeof chars[number]) => ({
       character, ...(config.mascot.characters[character]), visible: false, expressionsEnabled: true,
       expressionEpoch: 0, generation: 1, stateRevision: revision, modelId: config.live2d.modelIds[character],
@@ -160,7 +160,7 @@ async function fixture(page: Page, backend: Backend, enabled = true) {
       pause() { this.paused = true }
       load() {}
     }
-  }, { config, chars, model })
+  }, { config, chars, model, seikaConfigured })
   await page.goto(url)
 }
 
@@ -209,6 +209,45 @@ async function resolveProbe(page: Page, request: number, payload: unknown, error
     else probe.resolve(payload)
   }, { request, payload, error })
 }
+
+test('settings_yukari_shows_first_run_guide_after_enabling_without_moving_focus', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 840 })
+  await fixture(page, 'voicevox', false)
+  await openSettings(page)
+  const enabled = page.getByRole('checkbox', { name: '結月ゆかりを有効にする' })
+  const openGuide = button(page, '導入ガイドを開く')
+  const dialog = setupDialog(page)
+  await expect(openGuide).toHaveCount(0)
+
+  await enabled.press('Space')
+  await expect(openGuide).toBeVisible()
+  await expect(enabled).toBeChecked()
+  await expect(dialog).toHaveCount(0)
+  await openGuide.press('Enter')
+  await expect(dialog).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(openGuide).toBeFocused()
+
+  await openGuide.press('Enter')
+  const guide = dialog.getByRole('note')
+  await expect(guide).toBeVisible()
+  await expect(guide).toContainText('AssistantSeika 初回導入ガイド（VOICEROID2 連携）')
+  await expect(guide.getByRole('listitem')).toHaveCount(3)
+  expect(await guide.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+  await expect(dialog.locator('summary')).toHaveText('合成時の効果')
+})
+
+test('settings_yukari_hides_first_run_guide_when_seika_is_configured', async ({ page }) => {
+  await fixture(page, 'voicevox', true, true)
+  await openSettings(page)
+  await expect(page.getByRole('checkbox', { name: '結月ゆかりを有効にする' })).toBeChecked()
+  await expect(button(page, '導入ガイドを開く')).toHaveCount(0)
+  await setup(page)
+  const dialog = setupDialog(page)
+  await expect(password(dialog)).toHaveAttribute('placeholder', '設定済み（変更時のみ入力）')
+  await expect(dialog.getByRole('note')).toHaveCount(0)
+})
 
 test('settings_roundtrips_seika_drafts_without_serializing_the_password', async ({ browser }) => {
   for (const backend of ['assistantSeika', 'bouyomi'] as const) {
@@ -499,7 +538,7 @@ test('SEIKA-PATHS local paths stay in the draft until full save', async ({ page 
       const a = (await seika.boundingBox())!
       const b = (await voice.boundingBox())!
       for (const box of [a, b]) {
-        expect(box.height).toBeGreaterThanOrEqual(44)
+        expect(box.height).toBeGreaterThanOrEqual(28)
         expect(box.x).toBeGreaterThanOrEqual(0)
         expect(box.x + box.width).toBeLessThanOrEqual(width)
       }

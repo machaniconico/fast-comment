@@ -75,6 +75,16 @@
 
 <fieldset>
   <legend>AssistantSeika 接続設定{#if invalid} 要確認{/if}</legend>
+  {#if !draft.seikaConfigured}
+    <div class="seika-guide" role="note">
+      <strong>AssistantSeika 初回導入ガイド（VOICEROID2 連携）</strong>
+      <ol>
+        <li>AssistantSeika をインストールして起動し、「製品スキャン」で VOICEROID2（結月ゆかり）を認識させます。</li>
+        <li>「HTTP機能」タブで任意のパスワード（ローカル接続用の合言葉）を設定し、HTTP 機能を ON にします。ポートは 7180、ユーザー名は SeikaServerUser のままで構いません。</li>
+        <li>下の「パスワード」欄に同じ文字列を入力し、「接続確認・話者取得」で結月ゆかりの CID を選んで保存します。自動起動する場合は実行ファイルのパスも指定します。</li>
+      </ol>
+    </div>
+  {/if}
   <div class="fields">
     <label>AssistantSeika URL<input id="seika-url" type="text" bind:value={options.assistantSeikaUrl} placeholder="http://127.0.0.1:7180" /></label>
     <label>ユーザー名<input id="seika-user" type="text" bind:value={options.assistantSeikaUsername} placeholder="SeikaServerUser" /></label>
@@ -152,18 +162,28 @@
   {@render children?.()}
 </fieldset>
 <style>
-  summary {cursor:pointer;min-height:44px;line-height:44px;font-weight:600}
+  summary {cursor:pointer;min-height:28px;line-height:28px;font-weight:600}
   .effect {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end}
-  fieldset { font-size:14px;line-height:1.5;overflow-wrap:anywhere;min-width:0; margin:12px 0; padding:16px; border:1px solid color-mix(in srgb,currentColor 25%,transparent); border-radius:6px; }
+  fieldset { font-size:12px;line-height:1.35;overflow-wrap:anywhere;min-width:0; margin:6px 0; padding:8px 10px; border:1px solid color-mix(in srgb,currentColor 25%,transparent); border-radius:6px; }
   legend {font-weight:600;padding-inline:6px}
-  .fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px;align-items:end;margin-block:8px}
-  label {display:grid;gap:8px;min-width:0}
-  input,button {box-sizing:border-box;min-height:44px;max-width:100%;font:inherit;color:inherit;background:color-mix(in srgb,currentColor 6%,transparent);border:1px solid color-mix(in srgb,currentColor 60%,transparent);border-radius:4px;padding:6px;min-width:0}
-  button {cursor:pointer;margin-inline-end:4px;min-width:44px}
+  .seika-guide {
+    margin-bottom: 6px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, currentColor 6%, transparent);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .seika-guide ol { margin: 3px 0 0; padding-inline-start: 1.5em; }
+  .seika-guide li + li { margin-top: 2px; }
+  .fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:6px;align-items:end;margin-block:4px}
+  label {display:grid;gap:3px;min-width:0}
+  input,button {box-sizing:border-box;min-height:28px;max-width:100%;font:inherit;color:inherit;background:color-mix(in srgb,currentColor 6%,transparent);border:1px solid color-mix(in srgb,currentColor 60%,transparent);border-radius:4px;padding:3px 7px;min-width:28px}
+  button {cursor:pointer;margin-inline-end:4px;padding:3px 8px;min-width:28px}
   button:disabled {cursor:default;opacity:.6}
   summary:focus-visible,button:focus-visible,input:focus-visible {outline:2px solid currentColor;outline-offset:2px}
   button:hover:not(:disabled) {background:color-mix(in srgb,currentColor 14%,transparent)}
-  p {font-size:13px;margin:6px 0;line-height:1.6}
+  p {font-size:11px;margin:3px 0;line-height:1.35}
   .speakers {max-height:220px;overflow:auto}
   .speakers div {display:flex;gap:6px;flex-wrap:wrap;padding:4px 0;align-items:center}
   span {flex:1;overflow-wrap:anywhere}

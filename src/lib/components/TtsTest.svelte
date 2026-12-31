@@ -79,11 +79,12 @@
 </div>
 
 <style>
-  .test { display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-block:16px; }
-  label { display:grid; gap:8px; min-width:0; }
-  select, button { box-sizing:border-box; font:inherit; min-height:44px; min-width:0; padding:8px;
+  .test { display:flex; flex-wrap:wrap; align-items:end; gap:6px; margin-block:6px; font-size:12px; line-height:1.35; }
+  label { display:grid; gap:3px; min-width:0; }
+  select, button { box-sizing:border-box; font:inherit; min-height:28px; min-width:28px; padding:3px 7px;
     border-radius:4px; color:inherit; border:1px solid color-mix(in srgb,currentColor 60%,transparent);
     background:color-mix(in srgb,currentColor 6%,transparent); cursor:pointer; }
+  button { padding:3px 8px; }
   option { background:Canvas; color:CanvasText; }
   :is(button, select):focus-visible { outline:2px solid currentColor; outline-offset:2px; }
   button:is(:disabled,[aria-disabled=true]) { opacity:.65; cursor:default; }
