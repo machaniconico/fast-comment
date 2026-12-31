@@ -712,6 +712,7 @@ mod tests {
     #[test]
     fn flip_only_advances_the_target_revision() {
         let mut cfg = AppConfig::default();
+        cfg.mascot.expressions_enabled = true;
         cfg.mascot.characters.metan.flip_x = true;
         let mut rows = MascotId::ALL.map(|id| MascotSnapshot::from_config(id, &cfg));
         let row = &mut rows[1];
@@ -756,7 +757,9 @@ mod tests {
 
     #[test]
     fn snapshot_generation_changes_only_when_published_values_change() {
-        let mut rows = MascotId::ALL.map(|id| MascotSnapshot::from_config(id, &Default::default()));
+        let mut cfg = AppConfig::default();
+        cfg.mascot.expressions_enabled = true;
+        let mut rows = MascotId::ALL.map(|id| MascotSnapshot::from_config(id, &cfg));
         let row = &mut rows[0];
         assert!(!row.update(false, false, true, true, None, false));
         assert!(row.update(true, true, true, true, Some("model".into()), false));

@@ -1326,31 +1326,30 @@ pub(crate) fn prepare_config(
     config_dir: &Path,
     snapshot: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>> {
-    let mut current = read_config(config_dir)?.unwrap_or_default();
-    let mut restored = snapshot.map(json_object).transpose()?.unwrap_or_default();
-    if snapshot.is_none() {
-        // An absent file carries forward only effective local values.
-        let typed = serde_json::from_value::<AppConfig>(Value::Object(current))
+    let local = read_config(config_dir)?;
+    let fresh = || serde_json::to_value(AppConfig::default()).expect("default config serializes");
+    let (current, mut restored) = if let Some(bytes) = snapshot {
+        // 復元先にファイルがない場合だけ、新規プロファイルの接続先を使う。
+        let current = local.unwrap_or_else(|| fresh().as_object().unwrap().clone());
+        (current, json_object(bytes)?)
+    } else {
+        // 設定のない世代に戻す場合も、端末固有の値だけは新規設定に引き継ぐ。
+        let Some(local) = local else { return Ok(None) };
+        let typed = serde_json::from_value::<AppConfig>(Value::Object(local))
             .map_err(|_| BackupError::Invalid("設定の形式"))?;
-        current = serde_json::to_value(typed)
-            .expect("config serializes")
-            .as_object()
-            .expect("config object")
-            .clone();
-        let defaults =
-            serde_json::to_value(AppConfig::default()).expect("default config serializes");
+        let current = serde_json::to_value(typed).expect("config serializes");
+        let defaults = fresh();
+        let current = current.as_object().expect("config object");
         let defaults = defaults.as_object().expect("config object");
-        for path in URL_FIELDS.iter().copied().chain(kept_fields()) {
-            if config_field(&current, path) == config_field(defaults, path) {
-                set_config_field(&mut current, path, None);
-            }
+        if URL_FIELDS.iter().copied().chain(kept_fields())
+            .all(|path| config_field(current, path) == config_field(defaults, path))
+        {
+            return Ok(None);
         }
-    }
+        (current.clone(), defaults.clone())
+    };
     for path in URL_FIELDS.iter().copied().chain(kept_fields()) {
         set_config_field(&mut restored, path, config_field(&current, path).cloned());
-    }
-    if snapshot.is_none() && restored.is_empty() {
-        return Ok(None);
     }
     let mut checked = Value::Object(restored.clone());
     AppConfig::validate_seika(&mut checked, true)
@@ -1732,7 +1731,7 @@ mod tests {
         write(
             root,
             "config.json",
-            r#"{"credentials":{},"backup":{"keep":8}}"#,
+            r#"{"credentials":{},"backup":{"keep":8},"tts":{"options":{"assistantSeikaUrl":"http://localhost:7180"}}}"#,
         );
         write(root, "listeners.json", "{}");
         write(root, "templates/custom/file.html", "current");
@@ -1913,6 +1912,26 @@ mod tests {
         let config: AppConfig = serde_json::from_slice(&archive.files["config.json"]).unwrap();
         assert!(config.x_overrides.bearer_token.is_none());
         assert!(config.youtube_overrides.api_key.is_none());
+    }
+
+    #[test]
+    fn restore_distinguishes_missing_local_file_from_legacy_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let restore = |snapshot: Option<&[u8]>| {
+            let bytes = prepare_config(dir.path(), snapshot).unwrap().unwrap();
+            serde_json::from_slice::<AppConfig>(&bytes).unwrap()
+        };
+        assert!(prepare_config(dir.path(), None).unwrap().is_none());
+        let incoming = parse_import(serde_json::json!({})).unwrap();
+        assert_eq!(incoming.tts.options.assistant_seika_url, "http://127.0.0.1:7180");
+        assert_eq!(restore(Some(b"{}")), merge_import(&incoming, &AppConfig::default()).unwrap());
+        for local in ["{}", r#"{"tts":{"options":{"assistantSeikaUrl":""}}}"#] {
+            write(dir.path(), "config.json", local);
+            assert_eq!(restore(Some(b"{}")), incoming);
+            let mut expected = AppConfig::default();
+            expected.tts.options.assistant_seika_url = crate::tts::seika::legacy_url();
+            assert_eq!(restore(None), expected);
+        }
     }
 
     #[test]
@@ -2540,6 +2559,8 @@ mod tests {
         file.x_overrides.endpoints = current.x_overrides.endpoints.clone();
         file.x_post.callback_port = current.x_post.callback_port;
         file.twitcasting.callback_port = current.twitcasting.callback_port;
+        file.tts.options.assistant_seika_url = current.tts.options.assistant_seika_url.clone();
+        file.tts.options.assistant_seika_username = current.tts.options.assistant_seika_username.clone();
         file.tts.options.assistant_seika_path = current.tts.options.assistant_seika_path.clone();
         file.tts.options.voiceroid2_path = current.tts.options.voiceroid2_path.clone();
         file.tts.options.bouyomi_path = current.tts.options.bouyomi_path.clone();
@@ -2664,7 +2685,7 @@ mod tests {
         ] {
             let merged =
                 merge_import(&AppConfig::from_config_update(file).unwrap(), &current).unwrap();
-            assert_eq!(merged, expected_import(AppConfig::default(), &current));
+            assert_eq!(merged, expected_import(serde_json::from_str("{}").unwrap(), &current));
             assert_eq!(merged.credentials, current.credentials);
             assert_eq!(merged.x_overrides, current.x_overrides);
         }
@@ -2786,7 +2807,7 @@ mod tests {
                 Err("設定の形式が不正です (項目 .)".to_string())
             );
         }
-        assert_eq!(parse_import(serde_json::json!({})), Ok(AppConfig::default()));
+        assert_eq!(parse_import(serde_json::json!({})), Ok(serde_json::from_str("{}").unwrap()));
     }
 
     #[test]

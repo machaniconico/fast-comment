@@ -765,9 +765,13 @@ async fn tts_assigned_backend_uses_its_voice_namespace_and_legacy_fallback() {
             json!({})
         })
         .await;
-        source.fail_next(StatusCode::SERVICE_UNAVAILABLE);
+        // AssistantSeika retries a 503 once before falling back to Web Speech.
+        let attempts = if backend == "assistantSeika" { 2 } else { 1 };
+        for _ in 0..attempts {
+            source.fail_next(StatusCode::SERVICE_UNAVAILABLE);
+        }
         f.say(index, OVERRIDE_CHANNEL, TEXT).await;
-        assert_eq!(source.take().len(), 1);
+        assert_eq!(source.take().len(), attempts);
         f.web("検証します", voice);
         assert_eq!(f.app.last_assignment().await.as_deref(), Some(id));
         let notices = f.app.take_events("tts-notice");

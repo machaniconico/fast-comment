@@ -203,6 +203,26 @@ test('animation follows speech, reaction priority, expiration, breathing and ind
     [2, 1, 1, 1, 0, 1, 0])
 })
 
+test('PSD shows half, open and closed stages for corrected peaks from 62 and 109', () => {
+  for (const middle of [86, 46]) {
+    const sample = createPsdAnimation(0, () => 0.5)
+    const speech = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: [],
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes: [middle, 166, 0] } }, 1, 0)
+    assert.deepEqual([0, 20, 40].map(ms => sample(speech, ms).key),
+      ['neutral:1:false', 'neutral:2:false', 'neutral:0:false'])
+  }
+})
+
+test('PSD closes on a non-finite peak without losing adjacent speech', () => {
+  for (const invalid of [NaN, Infinity, -Infinity]) {
+    const sample = createPsdAnimation(0, () => 0.5)
+    const speech = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: [],
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes: [166, invalid, 86] } }, 1, 0)
+    assert.deepEqual([0, 20, 40].map(ms => sample(speech, ms).key),
+      ['neutral:2:false', 'neutral:0:false', 'neutral:1:false'])
+  }
+})
+
 test('live expression toggle keeps PSD speech, blink timing and nod motion', () => {
   let enabled = true
   const sample = createPsdAnimation(0, () => 0.5, () => enabled)
@@ -213,4 +233,133 @@ test('live expression toggle keeps PSD speech, blink timing and nod motion', () 
   assert.deepEqual(sample(speech, 4000), { key: 'neutral:2:true', motion: computePsdMotion(4, 1, 0) })
   const nod = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 2, reactions: ['nod'] }, 1, 4100)
   assert.deepEqual(sample(nod, 4310).motion, computePsdMotion(4.31, 0, -13))
+})
+
+test('Yukari PSD keeps the hysteresis boundaries', () => {
+  const tracker = createPsdMouthStageTracker(true)
+  assert.deepEqual(
+    [0.1499, 0.15, 0.10, 0.5499, 0.55, 0.52, 0.5199].map(value =>
+      advancePsdMouthStage(tracker, value, 30)),
+    [0, 1, 1, 1, 2, 2, 1]
+  )
+})
+
+test('Yukari PSD holds stage 2 for 24 ms', () => {
+  const tracker = createPsdMouthStageTracker(true)
+  assert.equal(advancePsdMouthStage(tracker, 0.8, 0), 2)
+  assert.equal(advancePsdMouthStage(tracker, 0.51, 10), 2)
+  for (const delta of [NaN, Infinity, -Infinity, -1, 0]) {
+    assert.equal(advancePsdMouthStage(tracker, 0.51, delta), 2)
+  }
+  assert.equal(advancePsdMouthStage(tracker, 0.51, 13), 2)
+  for (const delta of [NaN, Infinity, -Infinity, -1, 0]) {
+    assert.equal(advancePsdMouthStage(tracker, 0.51, delta), 2)
+  }
+  assert.equal(advancePsdMouthStage(tracker, 0.51, 1), 1)
+  assert.equal(advancePsdMouthStage(tracker, 0.8, 100), 2)
+  assert.equal(advancePsdMouthStage(tracker, 0.51, 23), 2)
+  assert.equal(advancePsdMouthStage(tracker, 0.51, 1), 1)
+})
+
+test('Yukari PSD keeps the close hold and closes on silence', () => {
+  const tracker = createPsdMouthStageTracker(true)
+  assert.equal(advancePsdMouthStage(tracker, 0.8, 0), 2)
+  assert.equal(advancePsdMouthStage(tracker, 0.02, 0), 1)
+  for (const delta of [NaN, Infinity, -Infinity, -1, 0]) {
+    assert.equal(advancePsdMouthStage(tracker, 0.02, delta), 1)
+  }
+  assert.equal(advancePsdMouthStage(tracker, 0.02, 59), 1)
+  assert.equal(advancePsdMouthStage(tracker, 0.02, 1), 0)
+
+  const recovered = createPsdMouthStageTracker(true)
+  assert.equal(advancePsdMouthStage(recovered, 0.8, 0), 2)
+  assert.equal(advancePsdMouthStage(recovered, 0.02, 0), 1)
+  assert.equal(advancePsdMouthStage(recovered, 0.02, 30), 1)
+  assert.equal(advancePsdMouthStage(recovered, 0.10, 0), 1)
+  assert.equal(advancePsdMouthStage(recovered, 0.02, 0), 1)
+  assert.equal(advancePsdMouthStage(recovered, 0.02, 30), 1)
+
+  const timedOpen = createPsdMouthStageTracker(true)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.8, 0), 2)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.8, 30), 2)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.8, 30), 2)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.02, 0), 1)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.8, 0), 2)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.51, 23), 2)
+  assert.equal(advancePsdMouthStage(timedOpen, 0.51, 1), 1)
+
+  for (const closeHold of [false, true]) {
+    for (const silent of [0.0199, 0, NaN, Infinity, -Infinity]) {
+      const mouth = createPsdMouthStageTracker(true)
+      assert.equal(advancePsdMouthStage(mouth, 0.8, 0), 2)
+      if (closeHold) {
+        assert.equal(advancePsdMouthStage(mouth, 0.02, 0), 1)
+        assert.equal(advancePsdMouthStage(mouth, 0.02, 30), 1)
+      }
+      assert.equal(advancePsdMouthStage(mouth, silent, 30), 0)
+      assert.equal(advancePsdMouthStage(mouth, 0.8, 0), 2)
+    }
+  }
+})
+
+test('Yukari PSD closes on speech end or envelope exhaustion', () => {
+  const sample = createPsdAnimation(0, () => 0.5, () => true, 'yukari')
+  const full = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: [],
+    lipSync: { utteranceId: 'A', positionMs: 0, amplitudes: [166, 166] } }, 1, 0)
+  assert.equal(sample(full, 0).key, 'neutral:2:false')
+  const ended = acceptFrame(full, { generation: 1, sequence: 2, reactions: [], lipSync: null }, 1, 20)
+  assert.equal(sample(ended, 20).key, 'neutral:0:false')
+
+  const short = createPsdAnimation(0, () => 0.5, () => true, 'yukari')
+  const single = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: [],
+    lipSync: { utteranceId: 'B', positionMs: 0, amplitudes: [166] } }, 1, 0)
+  assert.equal(short(single, 0).key, 'neutral:2:false')
+  assert.equal(short(single, 20).key, 'neutral:0:false')
+
+  const continued = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: [],
+    lipSync: { utteranceId: 'C', positionMs: 0, amplitudes: [166, 166, 0] } }, 1, 0)
+  const omitted = acceptFrame(continued, { generation: 1, sequence: 2, reactions: [] }, 1, 20)
+  const carry = createPsdAnimation(0, () => 0.5, () => true, 'yukari')
+  assert.equal(carry(continued, 0).key, 'neutral:2:false')
+  assert.equal(carry(omitted, 20).key, 'neutral:2:false')
+})
+
+test('Yukari PSD damps repeated stage changes', () => {
+  const amplitudes = [86, 166, 100, 100, 140, 141, 140, 141, 0]
+  const render = (character?: 'yukari') => {
+    const sample = createPsdAnimation(0, () => 0.5, () => true, character)
+    const speech = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: ['happy'],
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes } }, 1, 0)
+    const frames = amplitudes.map((_, index) => sample(speech, index * 20))
+    return { frames, blink: sample(speech, 4000) }
+  }
+  const yukari = render('yukari')
+  const fallback = render()
+  assert.deepEqual(yukari.frames.map(({ key }) => Number(key.split(':')[1])), [1, 2, 2, 1, 1, 2, 2, 2, 0])
+  for (let index = 0; index < yukari.frames.length; index++) {
+    const actual = yukari.frames[index].key.split(':')
+    const expected = fallback.frames[index].key.split(':')
+    assert.equal(actual[0], expected[0])
+    assert.equal(actual[2], expected[2])
+    assert.deepEqual(yukari.frames[index].motion, fallback.frames[index].motion)
+  }
+  const actualBlink = yukari.blink.key.split(':')
+  const expectedBlink = fallback.blink.key.split(':')
+  assert.equal(actualBlink[0], expectedBlink[0])
+  assert.equal(actualBlink[2], expectedBlink[2])
+  assert.deepEqual(yukari.blink.motion, fallback.blink.motion)
+})
+
+test('Other PSD characters keep the default mouth timing', () => {
+  const amplitudes = [86, 166, 100, 100, 140, 141, 140, 141, 0]
+  for (const character of ['tsumugi', 'zundamon', 'metan', undefined] as const) {
+    const sample = createPsdAnimation(0, () => 0.5, () => true, character)
+    const speech = acceptFrame({ sequence: 0 }, { generation: 1, sequence: 1, reactions: [],
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes } }, 1, 0)
+    assert.deepEqual(amplitudes.map((_, index) => Number(sample(speech, index * 20).key.split(':')[1])),
+      [1, 2, 1, 1, 1, 2, 1, 2, 0])
+    const tracker = createPsdMouthStageTracker(character === 'yukari')
+    assert.deepEqual([0.8, 0.12, 0.08, 0.08, 0.08, 0.3, 0].map(value =>
+      advancePsdMouthStage(tracker, value, 30)), [2, 1, 1, 1, 0, 1, 0])
+  }
 })

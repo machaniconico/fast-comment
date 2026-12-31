@@ -101,6 +101,28 @@ test('blinking and breathing continue while lip sync samples the current utteran
   assert.equal(acceptFrame(empty, frame({ sequence: 9, lipSync: state.lip?.value }), 2, 2052), empty);
 });
 
+test('non-finite peaks count as zero before interpolating adjacent samples', () => {
+  for (const invalid of [NaN, Infinity, -Infinity]) {
+    const state = acceptFrame(empty, frame({
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes: [166, invalid, 166] },
+    }), 1, 0);
+    assert.deepEqual([0, 10, 20, 30, 40].map(ms => mapParameters(state, DEFAULT_RIG, ms).mouth),
+      [166 / 255, 83 / 255, 0, 83 / 255, 166 / 255]);
+  }
+});
+
+test('Live2D opens partially, fully and closes for corrected peaks from 62 and 109', () => {
+  for (const middle of [86, 46]) {
+    const state = acceptFrame(empty, frame({
+      lipSync: { utteranceId: 'A', positionMs: 0, amplitudes: [middle, 166, 0] },
+    }), 1, 0);
+    const mouth = (ms: number) => mapLive2dMouthOpen(mapParameters(state, DEFAULT_RIG, ms).mouth!);
+    assert.ok(mouth(0) > 0 && mouth(0) < 1);
+    assert.equal(mouth(20), 1);
+    assert.equal(mouth(40), 0);
+  }
+});
+
 test('a reaction-only batch preserves the audio clock', () => {
   const state = acceptFrame(empty, frame({
     lipSync: { utteranceId: 'B', positionMs: 0, amplitudes: [0, 255, 0] },

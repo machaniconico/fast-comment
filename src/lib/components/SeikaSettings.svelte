@@ -86,7 +86,7 @@
     </div>
   {/if}
   <div class="fields">
-    <label>AssistantSeika URL<input id="seika-url" type="text" bind:value={options.assistantSeikaUrl} placeholder="http://127.0.0.1:7180" /></label>
+    <label>AssistantSeika URL<input id="seika-url" type="text" bind:value={options.assistantSeikaUrl} placeholder="http://localhost:7180" /></label>
     <label>ユーザー名<input id="seika-user" type="text" bind:value={options.assistantSeikaUsername} placeholder="SeikaServerUser" /></label>
     <label>パスワード<input type="password" autocomplete="new-password" value={draft.seikaPassword ?? ''}
       placeholder={draft.seikaPassword === '' ? '保存時に解除' : draft.seikaConfigured ? '設定済み（変更時のみ入力）' : '未設定'}
@@ -162,7 +162,18 @@
   {@render children?.()}
 </fieldset>
 <style>
-  summary {cursor:pointer;min-height:28px;line-height:28px;font-weight:600}
+  summary {
+    cursor: pointer; min-height: 28px; line-height: 28px; font-weight: 600;
+    color: var(--tts-summary-accent, #7fc8ff);
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 40%, transparent);
+    border-radius: 4px;
+    padding: 2px 8px;
+    margin-block: 4px;
+  }
+  summary:hover, details[open] > summary {
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 20%, transparent);
+  }
   .effect {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end}
   fieldset { font-size:12px;line-height:1.35;overflow-wrap:anywhere;min-width:0; margin:6px 0; padding:8px 10px; border:1px solid color-mix(in srgb,currentColor 25%,transparent); border-radius:6px; }
   legend {font-weight:600;padding-inline:6px}

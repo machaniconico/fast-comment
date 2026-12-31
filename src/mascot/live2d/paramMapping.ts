@@ -119,6 +119,10 @@ function expressionParameters(face: Face, rig: Rig): readonly Parameter[] {
     : rig.expressions[EXPRESSION_NAMES[face]] ?? FALLBACKS[face];
 }
 
+function finitePeak(peak: number | undefined): number {
+  return peak !== undefined && Number.isFinite(peak) ? peak : 0;
+}
+
 function mouthOpen(state: Animation, now: number): number | undefined {
   const lip = state.lip;
   if (!lip) return undefined;
@@ -126,8 +130,8 @@ function mouthOpen(state: Animation, now: number): number | undefined {
   if (!envelope) return lip.startedAt >= (state.reaction?.startedAt ?? 0) ? 0 : undefined;
   const sample = (envelope.positionMs + Math.max(0, now - lip.startedAt)) / SAMPLE_MS;
   const index = Math.floor(sample);
-  const first = envelope.amplitudes[index] ?? 0;
-  const second = envelope.amplitudes[index + 1] ?? 0;
+  const first = finitePeak(envelope.amplitudes[index]);
+  const second = finitePeak(envelope.amplitudes[index + 1]);
   return unit((first + (second - first) * (sample - index)) / 255);
 }
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import type { MascotSnapshot } from '../lib/ipc';
   import { activeModel, mascotSnapshot, mascotWindowAction, onMascotFrame, onMascotState } from './ipc';
 
@@ -23,8 +23,9 @@
       const element = canvas;
       const expressionsEnabled = () => snapshot?.expressionsEnabled !== false;
       if (model.kind === 'psd') {
+        const character = untrack(() => snapshot?.character);
         const dispose = mountPsdModel(element, model, () => animation,
-          (reason) => { message = reason; }, (inset) => { resizeInset = inset; }, expressionsEnabled);
+          (reason) => { message = reason; }, (inset) => { resizeInset = inset; }, expressionsEnabled, character);
         return () => {
           resizeInset = defaultResizeInset;
           dispose();

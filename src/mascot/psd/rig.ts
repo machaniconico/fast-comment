@@ -51,11 +51,22 @@ export const PSD_MOUTH_STAGE_THRESHOLDS: ReadonlyArray<{ readonly rise: number; 
   { rise: 0.55, fall: 0.55 }
 ]
 
-export const resolvePsdMouthStage = (mouthOpen: number, previous: PsdMouthStage | null): PsdMouthStage => {
+export const PSD_YUKARI_MOUTH_STAGE_THRESHOLDS: ReadonlyArray<{ readonly rise: number; readonly fall: number }> = [
+  { rise: 0.15, fall: 0.10 },
+  { rise: 0.55, fall: 0.52 }
+]
+
+export const PSD_YUKARI_MOUTH_OPEN_HOLD_MS = 24
+
+export const resolvePsdMouthStage = (
+  mouthOpen: number,
+  previous: PsdMouthStage | null,
+  thresholds = PSD_MOUTH_STAGE_THRESHOLDS
+): PsdMouthStage => {
   const value = Number.isFinite(mouthOpen) ? mouthOpen : 0
   let stage = previous ?? 0
-  while (stage < PSD_MOUTH_STAGE_THRESHOLDS.length && value >= PSD_MOUTH_STAGE_THRESHOLDS[stage].rise) stage += 1
-  while (stage > 0 && value < PSD_MOUTH_STAGE_THRESHOLDS[stage - 1].fall) stage -= 1
+  while (stage < thresholds.length && value >= thresholds[stage].rise) stage += 1
+  while (stage > 0 && value < thresholds[stage - 1].fall) stage -= 1
   return stage as PsdMouthStage
 }
 
@@ -72,9 +83,14 @@ export interface PsdMouthStageTracker {
   stage: PsdMouthStage
   /** How long the value has wanted the closed stage, or null when it does not. */
   closingForMs: number | null
+  yukari: boolean
+  /** How long the mouth has stayed at the fully open stage. */
+  openForMs: number
 }
 
-export const createPsdMouthStageTracker = (): PsdMouthStageTracker => ({ stage: 0, closingForMs: null })
+export const createPsdMouthStageTracker = (yukari = false): PsdMouthStageTracker => ({
+  stage: 0, closingForMs: null, yukari, openForMs: 0
+})
 
 export const advancePsdMouthStage = (
   tracker: PsdMouthStageTracker,
@@ -82,19 +98,47 @@ export const advancePsdMouthStage = (
   deltaMs: number
 ): PsdMouthStage => {
   const value = Number.isFinite(mouthOpen) ? mouthOpen : 0
-  const next = resolvePsdMouthStage(value, tracker.stage)
-  if (next > 0 || tracker.stage === 0 || value < PSD_MOUTH_SILENCE) {
-    tracker.stage = next
+  const elapsed = Number.isFinite(deltaMs) ? Math.max(0, deltaMs) : 0
+  const thresholds = tracker.yukari ? PSD_YUKARI_MOUTH_STAGE_THRESHOLDS : PSD_MOUTH_STAGE_THRESHOLDS
+  if (value < PSD_MOUTH_SILENCE) {
+    tracker.stage = 0
     tracker.closingForMs = null
+    tracker.openForMs = 0
+    return 0
+  }
+  const next = resolvePsdMouthStage(value, tracker.stage, thresholds)
+  if (next === 0 && tracker.stage > 0) {
+    tracker.openForMs = 0
+    tracker.closingForMs = tracker.closingForMs === null ? 0 : tracker.closingForMs + elapsed
+    // While the close is held, a fall from the open stage still shows the half one.
+    tracker.stage = tracker.closingForMs >= PSD_MOUTH_CLOSE_HOLD_MS ? 0 : 1
+    if (tracker.stage === 0) tracker.closingForMs = null
+    return tracker.stage
+  }
+  tracker.closingForMs = null
+  if (!tracker.yukari) {
+    tracker.openForMs = 0
+    tracker.stage = next
     return next
   }
-  tracker.closingForMs = tracker.closingForMs === null
-    ? 0
-    : tracker.closingForMs + (Number.isFinite(deltaMs) ? Math.max(0, deltaMs) : 0)
-  // While the close is held, a fall from the open stage still shows the half one.
-  tracker.stage = tracker.closingForMs >= PSD_MOUTH_CLOSE_HOLD_MS ? 0 : 1
-  if (tracker.stage === 0) tracker.closingForMs = null
-  return tracker.stage
+  if (tracker.stage === 2 && next === 1) {
+    tracker.openForMs += elapsed
+    if (tracker.openForMs < PSD_YUKARI_MOUTH_OPEN_HOLD_MS) {
+      tracker.stage = 2
+      return 2
+    }
+    tracker.openForMs = 0
+    tracker.stage = 1
+    return 1
+  }
+  if (next === 2) {
+    tracker.openForMs = tracker.stage === 2 ? tracker.openForMs + elapsed : 0
+    tracker.stage = 2
+    return 2
+  }
+  tracker.openForMs = 0
+  tracker.stage = next
+  return next
 }
 
 export interface PsdToolName {

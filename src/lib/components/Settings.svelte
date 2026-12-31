@@ -4534,6 +4534,7 @@
   }
   .engine legend, .tts-mascot-voices legend { font-weight: 600; padding-inline: 8px; }
   .tts-compact {
+    --tts-summary-accent: #7fc8ff;
     font-size: 12px;
     line-height: 1.35;
     overflow-wrap: anywhere;
@@ -4552,8 +4553,8 @@
     max-width: 100%;
     box-sizing: border-box;
     font-size: 12px;
-    padding: 3px 7px;
   }
+  .tts-compact :is(button,select,input:not([type=checkbox]):not([type=range])) { padding: 3px 7px; }
   .tts-compact button { padding: 3px 8px; }
   .settings .tts-compact :is(select,input:not([type=checkbox]):not([type=range]),.copy-btn,.export-btn) {
     border: 1px solid color-mix(in srgb, var(--settings-select-text) 60%, transparent);
@@ -4567,6 +4568,7 @@
   }
   .settings .tts-compact :global([aria-invalid=true][id]) { border-color: var(--tts-error, #ef9a9a); }
   .settings[data-theme='light'] .tts-compact { --tts-error: #a62222; }
+  .settings[data-theme='light'] :is(.tts-compact, .settings-fields) { --tts-summary-accent: #1565c0; }
   .tts-compact :focus-visible {
     outline: 2px solid var(--settings-select-text);
     outline-offset: 2px;
@@ -4574,7 +4576,18 @@
   }
   .engine label:has(+ .chk), .engine-tabs button, .engine summary { cursor: pointer; }
   .tts-compact .engine label:has(+ .chk) { display: flex; align-items: center; min-height: 28px; min-width: 28px; }
-  .engine summary { line-height: 28px; font-weight: 600; }
+  .engine summary {
+    line-height: 28px; font-weight: 600;
+    color: var(--tts-summary-accent, #7fc8ff);
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 40%, transparent);
+    border-radius: 4px;
+    padding: 2px 8px;
+    margin-block: 4px;
+  }
+  .engine summary:hover, .engine details[open] > summary {
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 20%, transparent);
+  }
   .engine h4 { margin: 12px 0 4px; color: inherit; }
   .engine-tabs {
     display: flex;

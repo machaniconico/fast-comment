@@ -529,7 +529,7 @@ impl Recovery {
         cid: Option<u32>,
         text: &str,
     ) -> Result<super::SpeechOutput, (&'static str, String)> {
-        let failure = match seika::attempt(opt, password, cid, text).await {
+        let failure = match seika::attempt(opt, password, cid, text, true).await {
             Ok(output) => return Ok(output),
             Err(e) => e,
         };
@@ -579,7 +579,10 @@ impl Recovery {
             if !request.valid(&self.cancel) || Instant::now() >= end {
                 return Err(code);
             }
-            seika::synthesize(opt, password, Some(cid), text).await
+            // 復旧後の SAVE2 は一時エラーでも再送しない。
+            seika::attempt(opt, password, Some(cid), text, false)
+                .await
+                .map_err(|e| e.code)
         };
         let result = tokio::select! {
             biased;
@@ -669,10 +672,12 @@ pub(super) mod tests {
     fn normalizes_connection_and_excludes_preview_edits() {
         let (_dir, mut cfg, r, _) = setup("");
         let o = &mut cfg.tts.options;
-        o.assistant_seika_url = " HTTP://127.0.0.1:07180/ ".into();
+        o.assistant_seika_url = " HTTP://LOCALHOST:07180/ ".into();
         o.assistant_seika_username.clear();
         assert!(r.intent.matches(o));
-        o.assistant_seika_url = "http://127.0.0.1:7181".into();
+        o.assistant_seika_url = seika::legacy_url();
+        assert!(!r.intent.matches(o));
+        o.assistant_seika_url = "http://localhost:7181".into();
         assert!(!r.intent.matches(o));
         o.assistant_seika_url.clear();
         o.assistant_seika_username = "other".into();

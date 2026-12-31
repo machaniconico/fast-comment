@@ -264,7 +264,9 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 - **bouyomi.rs**: 棒読みちゃん。`TCP 127.0.0.1:50001` にバイナリコマンド送信(コマンド0x0001, 速度/音量/声質/トーン/文字コードUTF-8/本文)。
 - **voicevox.rs**: VOICEVOX。`POST /audio_query` → `POST /synthesis` でwav取得 → 再生(UIへ送って再生 or rodio)。既定 `http://127.0.0.1:50021`。
 - **webspeech**: 実再生はUI側(`speechSynthesis`)。Rust が本文、速度、音程、実効音量、声を UI に送る。
-- **seika.rs** は AssistantSeika の HTTP 機能を使用する。接続確認・起動済み判定・復旧時の話者確認に GET `/AVATOR2` を呼び、発話は POST `/SAVE2/{cid}` に `talktext` と指定された効果だけを送る。接続期限は 2 秒、一覧は 5 秒・256 KiB、合成は 15 秒・16 MiB。PCM（8/16/24/32 bit）だけを受理し、共通 RIFF パーサーで長さと振幅を取得する。
+- **seika.rs** は AssistantSeika の HTTP 機能を使用する。接続確認・起動済み判定・復旧時の話者確認に GET `/AVATOR2` を呼び、発話は POST `/SAVE2/{cid}` に `talktext` と指定された効果だけを送る。接続期限は 2 秒、一覧は 5 秒・256 KiB、合成は 15 秒・16 MiB。PCM（8/16/24/32 bit）および IEEE Float（32/64 bit）を受理し、共通 RIFF パーサーで長さと振幅を取得する。
+- POST `/SAVE2/{cid}` の初回応答が HTTP 408・500・503 の場合のみ、250 ms 待って同じ接続先・認証・CID・本文・効果で 1 回再送し、2 回目の結果を使う。GET、クライアント側タイムアウト、WAV 検証失敗はこの再送の対象外。エラー本文は通知・ログに出さない。404 などの起動復旧は従来どおり。
+- 新規プロファイルでは `tts.enabled=true`、`tts.backend=webSpeech`。読み上げオプションは `readName=false`、`zundamonStyle=true`、`masterVolume=0.7`。既存設定で各項目が欠けている場合は順に true、false、未指定とする。
 - `tts.backend` は未割当コメントと手動・抽選・ウェルカム・実績の既定。担当がいる場合は行の明示割当を優先する。継承時は既定に従い、ゆかりだけは既定が VOICEVOX 系（AivisSpeech を含む）または棒読みちゃんなら AssistantSeika を使う。`tts.enabled=false` または既定 `none` は明示割当を含め全発話を止める。
 - 使用エンジンは既定と ON 行の解決結果から `none` と重複を除いた集合。稼働対象は既定が `none` なら空、それ以外は使用エンジンと同じ。`tts.enabled` は起動判定に影響しない。Windows 起動時の VOICEVOX は保存済みの稼働対象・種別・自動起動フラグ・ローカル URL を確認する。棒読みちゃんは起動時、通常の全体保存後、キャラ ON の即時確定後に保存済みの稼働対象なら端末のパス・昇格・重複防止の既存判定を 1 回行う。
 - **seika_launcher.rs**（Windows）。保存済みの稼働対象に AssistantSeika があり、少なくとも一方にパスがある場合、アプリ起動時とキャラ OFF → ON の確定時に非同期で起動を確認する。通常の全体保存では新たに稼働対象になった時か、稼働中に空でないパスを追加・変更した時だけ確認する。失敗・競合・取込・プレビュー・パスの削除だけでは起動しない。実行直前にも保存済みの対象と設定を照合する。
@@ -276,7 +278,7 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 - 使用する設定と担当はジョブ開始時に確定。Seika の CID はリスナー → 入場時の枠 → ゆかり担当時の個別値 → 全体の順。未設定・失敗時は枠の声を除いた Web Speech に進む。警告はエンジン別に 30 秒超の間隔で出し、Seika の全モードで通知時刻を共有する。
 - WAV は共通 FIFO と masterVolume を使用する。通常コメントは 1 件先読みし、対象指定テストは先行 WAV の終了まで合成を待つ。
 - 読み上げ整形: 名前/本文の読み方、URL省略、絵文字除去、長文カット等(設定可)。
-- 設定の「ずんだもん語尾に変換」(`tts.options.zundamonStyle`、既定 OFF)を有効にすると、§6.2 の担当条件を満たすコメント本文の語尾を Rust で変換する。処理順は絵文字除去 → URL 省略 → 辞書 → 語尾変換 → テンプレート → 長文カット。手動・抽選・ウェルカム読み上げは語尾変換を省く。
+- 設定の「ずんだもん語尾に変換」(`tts.options.zundamonStyle`)を有効にすると、§6.2 の担当条件を満たすコメント本文の語尾を Rust で変換する。処理順は絵文字除去 → URL 省略 → 辞書 → 語尾変換 → テンプレート → 長文カット。手動・抽選・ウェルカム読み上げは語尾変換を省く。
 - 棒読みちゃんのテスト読み上げはプレビューの反映を待ち、自動起動せず有効設定で「読み上げテストです」を共通整形し、テンプレートを省いて送る。語尾変換を ON にすると「読み上げテストなのだ」になる。
 - 枠ごとの上書き(`channels[].overrides`、データ形式は §10): 判定順は 全体の `backend`(親スイッチ。枠は読み上げを開けない)→ リスナーのミュートと `skip_tts` → 枠の `ttsEnabled=false` → 既存のフィルタ(`should_speak`)。枠の設定は全体を狭めるだけ。エンジンは枠で選べない。
   - 声は項目ごとに リスナー > 枠 > 全体 で解決する。VOICEVOX の担当キャラには §6.2 の個別設定または標準 ID も使う(`effective_voice`)。枠の声はその発話の解決先エンジンの項目だけが効く。他のエンジンの項目は保存するが使わない。速度・音程はリスナーと全体だけ。
@@ -307,6 +309,8 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 
 ### 6.2 複数マスコットとコメント読み上げ
 
+新規プロファイルでは全キャラの有効化・起動時表示は OFF、表情は OFF、反応は担当のみ。既存設定で表情・反応が欠けている場合はそれぞれ ON・表示中の全員とする。
+
 | 固定順 | ID | ウィンドウラベル | OBS で選ぶタイトル | VOICEVOX 標準 ID |
 | --- | --- | --- | --- | --- |
 | 1 | `zundamon` | `mascot-zundamon` | fast-comment マスコット（ずんだもん） | 3 |
@@ -330,6 +334,7 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 - PSD は標準 Downloads 直下と立ち絵候補の直下も限定探索する。フォルダ・ZIP は model3.json 優先、なければ単一 PSD を登録する。PSD v1、64 MiB 以下、描画は 8 bit RGB のレイヤー素材に対応する。models.json の kind 省略は live2d とし、psd のときは psd にファイル名を記録する。キャラごとのモデル ID と読み上げ選択は共通。
 - PSD は Cubism 不要。Worker でレイヤーを分類し、坂本アヒル式ゆかり ver1.2・つむぎ・ずんだもん V3 のプリセットまたは名前から表情を判定する。Canvas 2D で口パク、瞬き、呼吸、うなずき、表情を描画し、モデル切替時は Canvas を再生成する。
 - ゆかりの PSD はレイヤー階層の署名で判定する。一体型と分離型の眉・目を排他的に選び、瞬きは分離型の目だけを置換する。閉口時は表情の静止口、発話時は開け小・大を使用する。任意差分は通常表情や PSD の既定表示で補い、署名不足時は汎用リグを使う。
+- ゆかりの PSD 口パクはキャラクターが `yukari` のときだけ適用する。半開→全開の上昇閾値は 0.55、全開→半開の下降閾値は 0.52、全開の最小保持は 24 ms。閉口保持 60 ms と無音 0.02 は他キャラと共通で、他キャラの PSD は下降 0.55・全開保持なしを維持する。 閉口候補（0.02 以上 0.10 未満）では、全開直後でも全開の 24 ms 保持より閉口保持（半開・60 ms）を優先する。
 - ゆかりの継承・各行の明示割当も §6 の稼働対象判定に含む。スキップ・キュー消去・一時停止・終了は処理中の復旧を中断し、音声・代替発話・警告を送らない。先行 WAV のスキップ時も先読み中の復旧は中断する。通常の先読み合成は維持する。
 - ゆかりのセットアップから全方式で接続先・自動起動パス・声を編集できる。解決先が Seika 以外ならその旨を表示する。接続欄はセットアップと TTS 設定で二重に表示しない。リスナーの CID は常時編集でき、他方式の声と独立に保持する。
 - Live2D 描画対応版は Windows で `pnpm fetch:live2d` を実行してからビルドする。Framework 未取得時は案内を表示する。取得時はマスコットで WebGL2 描画を行い、非表示時に解放し、コンテキスト復帰時は再構築する。
@@ -351,7 +356,8 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 - NG・ローカル非表示の判定を通過した新着コメントが対象。履歴・バックフィル・コンボ更新は `route.uncounted` で除外する。SuperChat / Bits は驚き、Gift / Membership は笑顔を優先する。通常コメントは末尾の `?` / `？` で考える表情、末尾の `草`・英単語や URL に含まれない `w` / `ｗ`（連続可）で笑い、その他でうなずく。
 - 全員共通の「表情の変化を有効にする」は Live2D と PSD に即時反映し、保存時に確定する。OFF では表示中の表情を解除し、笑顔・笑い・驚き・考え込みをうなずきに置き換える。口パク・まばたき・呼吸・揺れは継続する。
 - Rust は約 16ms ごとに反応と直近の口パク状態を `mascot-frame` としてマスコットウィンドウへ送る。同種の反応をまとめ、驚き・笑顔・笑い・考える表情・うなずきの順で最大 3 種を保持する。ペイロードは `sequence`、`generation`、抽出時の `expressionEpoch`、`reactions`、必要時の `lipSync`。同じ世代では、表情設定が OFF の状態を受け取ったとき、または `expressionEpoch` が変わったときに表示中の表情を解除する。表情設定が OFF、またはフレームと現在の状態の `expressionEpoch` が異なる場合、フレームの表情をうなずきに置き換える。口パクの省略は継続、`null` は閉口を表す。
-- VOICEVOX と AssistantSeika の PCM WAV は Rust で 20ms ごとの振幅ピークを 0〜255 に量子化する。上限は 1,500 点（30 秒）。VOICEVOX の未対応・不正な形式は振幅列を省略して既存の音声再生へ渡す。AssistantSeika で PCM として検証できなければ Web Speech に切り替える。メインの FIFO は `tts-audio` の旧文字列形式も再生できる。
+- VOICEVOX と AssistantSeika の PCM / IEEE Float WAV は Rust で 20ms ごとの振幅ピークを 0〜255 に量子化する。上限は 1,500 点（30 秒）。VOICEVOX の未対応・不正な形式は振幅列を省略して既存の音声再生へ渡す。AssistantSeika で PCM / IEEE Float として検証できなければ Web Speech に切り替える。メインの FIFO は `tts-audio` の旧文字列形式も再生できる。
+- Rust は登録直前に口パク用の 20ms ピーク列だけを発話ごとに補正する。最大値 P が 8 以下なら全点 0、166 以上なら無変更。その他は各点 p を `round(max(p − 8, 0) × min(166 / (P − 8), 3.2))` に変換する。WAV と生ピークは変更しない。Live2D・PSD は非有限値を 0 として補間する。
 - TTS core の epoch 確認と同じロック内で、WAV 送出前に UUID・担当・素材世代・振幅・任意の反応を Rust に登録する。メインへの音声は UUID と WAV だけ。送出失敗は当該登録だけを取り消す。開始待ち最大 50 件と現在 1 件を保持し、最初の waiting で昇格して古い登録を破棄する。スキップ・一時停止・消去は登録を解放してから取消を送る。再生中のスキップでは合成中の先読みを保持する。
 - メイン専用の同期 `mascot_tts_playback` へ FIFO 順に UUID、状態、再生位置を通知する。旧振幅入力は検証だけ行う。未登録 ID、昇格前の playing、旧世代の通知は無視する。playing で担当だけが実位置から口パクし、waiting・ended・error・canceled で閉じる。振幅がなければ口パクしない。行別に世代と sequence を検証する。
 - Live2D はモデルの exp3（`exp_smile`、`exp_laugh`、`exp_surprise`、`exp_sad3`、`exp_angry`、`exp_shy`）またはパラメータで表情を作る。通常時も `EyeBlink` グループ（代替は左右の目の開き）と `ParamBreath` を動かす。うなずきは `ParamAngleY`、発話中の口の開きは `LipSync` グループ（代替は `ParamMouthOpenY`）を表情より後に適用する。非表示時は描画を止め、再表示時は古い世代の表情・発話を破棄する。
@@ -566,10 +572,10 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 - `tts.options.assistantSeikaPath` と `tts.options.voiceroid2Path` は各製品の実行ファイルの絶対パス。前後の空白を除き、欠落・空欄は製品ごとに手動起動。起動時に通常ファイルかつ拡張子 .exe であることを確認する。共通の接続設定と CID の間で編集し、全体保存後に反映する。プレビュー・接続確認・テストの引数には含めない。
 
-- `tts.options.assistantSeikaUrl` は既定 http://127.0.0.1:7180。明示ポート付きの HTTP で 127.0.0.1・[::1]・localhost だけを許可し、プロキシ・リダイレクト・圧縮を使わない。`assistantSeikaUsername` の既定は SeikaServerUser。
-- `assistantSeikaCid` は全体・ゆかり行・枠・リスナーで null なら継承、0 も有効な u32。ゆかりの VOICEVOX 話者と他行の CID は読込時に無視し、保存・取込・プレビューでは拒否する。`assistantSeikaEffects` は speed（正）、volume・pitch・intonation（非負）を任意指定する。
+- `tts.options.assistantSeikaUrl` は新規作成時と設定画面の空欄入力で `http://localhost:7180`、既存ファイルの欠落・空欄で `http://127.0.0.1:7180`。明示ポート付きの HTTP で 127.0.0.1・[::1]・localhost だけを許可し、プロキシ・リダイレクト・圧縮を使わない。`assistantSeikaUsername` の既定は SeikaServerUser。
+- `assistantSeikaCid` は全体・ゆかり行・枠・リスナーで null なら継承、0 も有効な u32。ゆかりの VOICEVOX 話者と他行の CID は読込時に無視し、保存・取込・プレビューでは拒否する。`assistantSeikaEffects` は speed（正）、volume・pitch・intonation（非負）を任意指定する。新規時は `{"speed":0.85,"volume":1.2,"intonation":1.5}`、既存設定で欠落時は `{}`。パスワード・パス・CID は未設定。
 - Basic 認証のパスワードは credentials に保存する。main の revision 付き全体保存で別引数を渡す。省略・null は維持、空文字は解除。保存値は同じ正規 URL・ユーザー名にだけ使用し、接続先変更時は再入力または解除を求める。設定応答は秘密を除き main に設定有無を返す。プレビューに入力中の秘密を載せない。接続確認の明示入力はその試行だけで使用する。
-- 書き出しとバックアップでは接続先・ユーザー名・パスワードを除き、取込・復元では端末の組を維持する。CID・効果・バックエンド・マスコット設定は移行対象。
+- 書き出しとバックアップでは接続先・ユーザー名・パスワードを除き、取込・復元では端末の組を維持する。復元先に設定ファイルがない場合は新規の接続先を使う。CID・効果・バックエンド・マスコット設定は移行対象。
 
 ### 読み上げ音量の互換性と保存
 
@@ -589,7 +595,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 ### マスコット設定
 
-- `mascot.characters` と `live2d.modelIds` は §6.2 の固定 4 キー。各行の `enabled=false`、`showOnStartup=false`、`alwaysOnTop=true`、`flipX=false`（省略・旧形式移行時も同じ。「設定を保存」でキャラ別の既定値を確定）、`voicevoxSpeakerId=null`（標準 ID）、モデルは null が既定。`mascot.repeatMode` は random（既定）/ avoidConsecutive、`mascot.reactionMode` は allVisible（既定）/ speakerOnly。`mascot.expressionsEnabled` は既定で true。実行時の表示・ピン・左右反転・履歴・再生状態は保存しない。
+- `mascot.characters` と `live2d.modelIds` は §6.2 の固定 4 キー。各行の `enabled=false`、`showOnStartup=false`、`alwaysOnTop=true`、`flipX=false`（省略・旧形式移行時も同じ。「設定を保存」でキャラ別の既定値を確定）、`voicevoxSpeakerId=null`（標準 ID）、モデルは null が既定。`mascot.repeatMode` は random（既定）/ avoidConsecutive、`mascot.reactionMode` は新規時 speakerOnly、欠落時 allVisible。`mascot.expressionsEnabled` は新規時 false、欠落時 true。実行時の表示・ピン・左右反転・履歴・再生状態は保存しない。
 - 両マップは独立に存在を判定し、空や部分指定でも存在すれば旧値を補わない。未知のキーは無視する。モデル ID は前後の空白を除き小文字のハイフン付き UUID に揃え、無効値・非文字列はその行だけ null。未登録 UUID も保持する。
 - `characters` 欠落時は旧 `mascot.character` の 1 行を ON にし、旧起動・最前面フラグを移す。off・未指定なら全員 OFF でフラグをずんだもんに移す。`modelIds` 欠落時の有効な旧 `live2d.modelId` は旧キャラ（off・未指定ならずんだもん）へ移す。旧キャラはこのいずれかの移行で必要な時だけ検証する。TTS 設定を保持し、読込時に書き戻さず、保存・返却・バックアップ・復元は正規形だけを出力する。
 - 既知のマップ・行はオブジェクト、フラグは真偽値、モードは定義済み文字列、`voicevoxSpeakerId` は u32 または null を要求する。移行で読む旧項目も同じ規則で検証し、不正な値は固定の項目パスを示して拒否する。起動時は退避成功後に不正なマスコット設定を含む元ファイルを取り除き、全体の既定値で開始する。退避失敗時は保存停止。
