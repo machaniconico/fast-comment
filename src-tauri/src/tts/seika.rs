@@ -18,6 +18,9 @@ pub const LIMITS: Limits = Limits {
     synthesis_bytes: 16 * 1024 * 1024,
 };
 pub fn default_url() -> String {
+    "http://localhost:7180".into()
+}
+pub fn legacy_url() -> String {
     "http://127.0.0.1:7180".into()
 }
 pub fn default_user() -> String {
@@ -37,6 +40,14 @@ pub fn origin(input: &str) -> Option<String> {
     }
     let port = port.parse::<std::num::NonZeroU16>().ok()?;
     Some(format!("http://{host}:{port}"))
+}
+// 旧ファイルの空欄は保存済みパスワードと同じ接続先を維持する。
+pub fn stored_origin(input: &str) -> Option<String> {
+    if input.trim().is_empty() {
+        Some(legacy_url())
+    } else {
+        origin(input)
+    }
 }
 pub fn username(input: &str) -> Option<String> {
     let s = input.trim();
@@ -149,6 +160,19 @@ impl From<&'static str> for Failure {
     }
 }
 
+async fn send_save2<F>(mut send: impl FnMut() -> F) -> reqwest::Result<reqwest::Response>
+where
+    F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let response = send().await?;
+    if !matches!(response.status().as_u16(), 408 | 500 | 503) {
+        return Ok(response);
+    }
+    drop(response);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    send().await
+}
+
 struct Connection<'a> {
     url: String,
     user: String,
@@ -170,32 +194,35 @@ impl<'a> Connection<'a> {
             password,
         })
     }
-    async fn request(&self, post: Option<(u32, Value)>) -> Result<Vec<u8>, Failure> {
+    async fn request(&self, post: Option<(u32, Value, bool)>) -> Result<Vec<u8>, Failure> {
         let client = local_client()?;
-        let (req, timeout, cap, missing) = match post {
+        let send = |req: reqwest::RequestBuilder, timeout| {
+            req.header("Accept-Encoding", "identity")
+                .timeout(timeout)
+                .basic_auth(&self.user, Some(self.password))
+                .send()
+        };
+        let (response, cap, missing) = match post {
             None => (
-                client.get(format!("{}/AVATOR2", self.url)),
-                LIMITS.list,
+                send(client.get(format!("{}/AVATOR2", self.url)), LIMITS.list).await,
                 LIMITS.list_bytes,
                 "apiNotFound",
             ),
-            Some((cid, body)) => (
-                client.post(format!("{}/SAVE2/{cid}", self.url)).json(&body),
-                LIMITS.synthesis,
-                LIMITS.synthesis_bytes,
-                "speakerNotFound",
-            ),
+            Some((cid, body, retry)) => {
+                let url = format!("{}/SAVE2/{cid}", self.url);
+                let post = || send(client.post(&url).json(&body), LIMITS.synthesis);
+                let response = if retry {
+                    send_save2(post).await
+                } else {
+                    post().await
+                };
+                (response, LIMITS.synthesis_bytes, "speakerNotFound")
+            }
         };
-        let mut res = req
-            .header("Accept-Encoding", "identity")
-            .timeout(timeout)
-            .basic_auth(&self.user, Some(self.password))
-            .send()
-            .await
-            .map_err(|e| Failure {
-                before_headers: e.is_connect() || !e.is_timeout(),
-                code: transport(e),
-            })?;
+        let mut res = response.map_err(|e| Failure {
+            before_headers: e.is_connect() || !e.is_timeout(),
+            code: transport(e),
+        })?;
         match res.status().as_u16() {
             200..=299 => (),
             401 | 403 => return Err("authFailed".into()),
@@ -221,7 +248,9 @@ pub async fn synthesize(
     cid: Option<u32>,
     text: &str,
 ) -> ResultCode<super::SpeechOutput> {
-    attempt(opt, password, cid, text).await.map_err(|e| e.code)
+    attempt(opt, password, cid, text, true)
+        .await
+        .map_err(|e| e.code)
 }
 
 pub(super) async fn attempt(
@@ -229,6 +258,7 @@ pub(super) async fn attempt(
     password: &str,
     cid: Option<u32>,
     text: &str,
+    retry: bool,
 ) -> Result<super::SpeechOutput, Failure> {
     let conn = Connection::new(
         &opt.assistant_seika_url,
@@ -239,7 +269,9 @@ pub(super) async fn attempt(
     if !opt.assistant_seika_effects.is_empty() {
         body["effects"] = json!(opt.assistant_seika_effects)
     }
-    let wav = conn.request(Some((cid.ok_or("missingCid")?, body))).await?;
+    let wav = conn
+        .request(Some((cid.ok_or("missingCid")?, body, retry)))
+        .await?;
     let peaks = super::wav::wav_amplitudes(&wav)
         .filter(|v| !v.is_empty())
         .ok_or("invalidWav")?;
@@ -360,6 +392,32 @@ fn speakers(root: &Value, conn: &Connection) -> Option<Value> {
 mod tests {
     use super::*;
 
+    // 途中で pause するとタイマーのミリ秒境界への切り上げが入る。
+    #[tokio::test(start_paused = true)]
+    async fn save2_waits_250ms_and_returns_the_second_response_without_further_retries() {
+        for second in [200_u16, 503, 401] {
+            let start = tokio::time::Instant::now();
+            let mut calls = Vec::new();
+            let response = send_save2(|| {
+                calls.push(start.elapsed());
+                let status = match calls.len() {
+                    1 => 500,
+                    2 => second,
+                    _ => panic!("unexpected third SAVE2"),
+                };
+                let response = axum::http::Response::builder()
+                    .status(status)
+                    .body(Vec::<u8>::new())
+                    .unwrap();
+                std::future::ready(Ok(response.into()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), second);
+            assert_eq!(calls, [Duration::ZERO, Duration::from_millis(250)]);
+        }
+    }
+
     #[tokio::test]
     async fn only_transport_before_headers_is_recoverable() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -367,7 +425,8 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut opt = TtsOptions::default();
             opt.assistant_seika_url = format!("http://{}", listener.local_addr().unwrap());
-            let call = tokio::spawn(async move { attempt(&opt, "test", Some(0), "text").await });
+            let call =
+                tokio::spawn(async move { attempt(&opt, "test", Some(0), "text", true).await });
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
             assert!(socket.read(&mut buf).await.unwrap() > 0);

@@ -83,6 +83,15 @@ impl FakeHttp {
         self.state.replies.lock().unwrap().push_back(response);
     }
 
+    fn fail_save2_twice(&self) {
+        for _ in 0..2 {
+            self.reply(Reply::Body(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                b"unavailable".to_vec(),
+            ));
+        }
+    }
+
     fn json(&self, value: Value) {
         self.reply(Reply::Body(
             StatusCode::OK,
@@ -314,6 +323,30 @@ pub(super) fn pcm(block_peaks: &[i16]) -> Vec<u8> {
     bytes
 }
 
+fn float32_wav(samples: &[f32]) -> Vec<u8> {
+    let data_size = (samples.len() * 4) as u32;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((4 + 24 + 12 + 8 + data_size).to_le_bytes());
+    bytes.extend(b"WAVE");
+    bytes.extend(b"fmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(3u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(48_000u32.to_le_bytes());
+    bytes.extend((48_000u32 * 4).to_le_bytes());
+    bytes.extend(4u16.to_le_bytes());
+    bytes.extend(32u16.to_le_bytes());
+    bytes.extend(b"fact");
+    bytes.extend(4u32.to_le_bytes());
+    bytes.extend((samples.len() as u32).to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(data_size.to_le_bytes());
+    for sample in samples {
+        bytes.extend(sample.to_le_bytes());
+    }
+    bytes
+}
+
 pub(super) fn config(
     backend: &str,
     seika_url: &str,
@@ -486,6 +519,13 @@ fn basic(username: &str, password: &str) -> String {
         "Basic {}",
         STANDARD.encode(format!("{username}:{password}"))
     )
+}
+
+fn assert_retried_post(mut calls: Vec<HttpCall>, cid: u32, text: &str, effects: Value) {
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    calls.pop();
+    assert_post(calls, cid, text, effects);
 }
 
 fn assert_post(calls: Vec<HttpCall>, cid: u32, text: &str, effects: Value) {
@@ -1116,7 +1156,7 @@ async fn seika_url_accepts_only_canonical_local_http_origins() {
     let ipv6 = FakeHttp::start_on("[::1]:0", Vec::new()).await;
     let app = &f.app;
     for (input, canonical) in [
-        ("".into(), "http://127.0.0.1:7180".into()),
+        ("".into(), "http://localhost:7180".into()),
         (format!("  {}/  ", f.seika.url), f.seika.url.clone()),
         (
             format!(
@@ -1411,6 +1451,51 @@ async fn seika_save2_posts_native_effects_without_probe_and_extracts_pcm() {
         assert_eq!(registration["amplitudes"], json!([0, 255, 0, 255]));
         f.drain_wav().await;
     }
+    f.no_requests();
+}
+
+#[tokio::test]
+async fn seika_accepts_float32_wav_with_fact_chunk_and_drives_lipsync() {
+    let f = Fixture::new("assistantSeika").await;
+    let samples: Vec<f32> = (0..34_080)
+        .map(|i| (0.2439_f64 * (i as f64 * std::f64::consts::TAU / 960.0).cos()) as f32)
+        .collect();
+    let wav = float32_wav(&samples);
+    let raw = fast_comment_lib::tts::wav::wav_amplitudes(&wav).unwrap();
+    assert_eq!(raw.into_iter().max(), Some(62));
+    f.seika.reply(Reply::Body(StatusCode::OK, wav.clone()));
+    f.say("yukari", TEXT).await;
+    assert_post(f.seika.take(), 12, TEXT, json!({"speed":1.1,"volume":0}));
+    let event = audio(&f.app);
+    assert_eq!(
+        STANDARD
+            .decode(event["wavBase64"].as_str().unwrap())
+            .unwrap(),
+        wav
+    );
+    let registration = f
+        .app
+        .playback_registration(event["utteranceId"].as_str().unwrap())
+        .await;
+    assert_eq!(registration["durationMs"], 710);
+    let amplitudes = registration["amplitudes"].as_array().unwrap();
+    assert_eq!(amplitudes.len(), 36);
+    assert_eq!(
+        amplitudes.iter().map(|v| v.as_u64().unwrap()).max(),
+        Some(166)
+    );
+    assert!(f.app.take_events("tts-speak").is_empty());
+    playback(&f.app, &event, "playing", 20).await;
+    let frames = f.app.take_events("mascot-frame");
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["target"] == "mascot-yukari"
+                && frame["payload"]["lipSync"].is_object())
+    );
+    playback(&f.app, &event, "ended", 710).await;
+    f.drain_wav().await;
+    assert!(f.app.take_events("tts-speak").is_empty());
     f.no_requests();
 }
 
@@ -1807,7 +1892,7 @@ async fn seika_missing_cid_or_password_falls_back_without_sending_http() {
 }
 
 #[tokio::test]
-async fn seika_http_errors_are_typed_redacted_and_never_retried() {
+async fn seika_http_errors_are_typed_redacted_and_only_transient_posts_retry_once() {
     let mut fixed = std::collections::BTreeMap::new();
     for backend in ["assistantSeika", "voicevox", "bouyomi"] {
         for (status, get_code, post_code) in [
@@ -1815,7 +1900,10 @@ async fn seika_http_errors_are_typed_redacted_and_never_retried() {
             (Some(403), "authFailed", "authFailed"),
             (Some(404), "apiNotFound", "speakerNotFound"),
             (Some(302), "badStatus", "badStatus"),
+            (Some(408), "badStatus", "badStatus"),
             (Some(500), "badStatus", "badStatus"),
+            (Some(502), "badStatus", "badStatus"),
+            (Some(503), "badStatus", "badStatus"),
             (None, "unavailable", "unavailable"),
         ] {
             let f = Fixture::new(backend).await;
@@ -1840,9 +1928,18 @@ async fn seika_http_errors_are_typed_redacted_and_never_retried() {
             assert!(!error.to_string().contains("body-only-"));
             assert_get(f.seika.take(), &basic(USER, SECRET));
             assert!(f.app.take_events("tts-notice").is_empty());
+            let retry = matches!(status, Some(408 | 500 | 503));
             f.seika.reply(failure());
+            if retry {
+                f.seika.reply(failure());
+            }
             f.say("yukari", TEXT).await;
-            assert_post(f.seika.take(), 0, TEXT, json!({"speed":1.1,"volume":0}));
+            let effects = json!({"speed":1.1,"volume":0});
+            if retry {
+                assert_retried_post(f.seika.take(), 0, TEXT, effects);
+            } else {
+                assert_post(f.seika.take(), 0, TEXT, effects);
+            }
             assert_web(&f.app, TEXT, true);
             let warning = notice(&f.app, "assistantSeika", post_code);
             assert_redacted(&json!(warning), &f.seika.url, TEXT);
@@ -1851,10 +1948,45 @@ async fn seika_http_errors_are_typed_redacted_and_never_retried() {
                 fixed.entry(post_code).or_insert_with(|| warning.clone()),
                 &warning
             );
-            assert_redacted(&json!(f.app.take_logs()), &f.seika.url, TEXT);
+            let logs = json!(f.app.take_logs());
+            assert_redacted(&logs, &f.seika.url, TEXT);
+            assert!(!logs.to_string().contains("body-only-"));
             assert!(f.vox.take().is_empty());
             assert!(f.bouyomi.take().is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn transient_save2_replays_the_same_request_and_plays_one_wav() {
+    for status in [408, 500, 503] {
+        let f = Fixture::new("assistantSeika").await;
+        f.seika.reply(Reply::Body(
+            StatusCode::from_u16(status).unwrap(),
+            b"body-only-error".to_vec(),
+        ));
+        f.seika.reply(Reply::Body(StatusCode::OK, f.wav.clone()));
+        f.say("yukari", TEXT).await;
+        assert_retried_post(f.seika.take(), 12, TEXT, json!({"speed":1.1,"volume":0}));
+        assert_eq!(audio(&f.app)["wavBase64"], STANDARD.encode(&f.wav));
+        assert!(f.app.take_events("tts-notice").is_empty());
+        assert!(f.app.take_events("tts-speak").is_empty());
+        assert!(!f.app.take_logs().join("").contains("body-only-error"));
+        f.no_requests();
+    }
+}
+
+#[tokio::test]
+async fn save2_retry_reports_the_final_auth_error() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let f = Fixture::new("assistantSeika").await;
+        f.seika
+            .reply(Reply::Body(StatusCode::SERVICE_UNAVAILABLE, Vec::new()));
+        f.seika.reply(Reply::Body(status, Vec::new()));
+        f.say("yukari", TEXT).await;
+        assert_retried_post(f.seika.take(), 12, TEXT, json!({"speed":1.1,"volume":0}));
+        assert_web(&f.app, TEXT, false);
+        notice(&f.app, "assistantSeika", "authFailed");
     }
 }
 
@@ -1985,7 +2117,7 @@ async fn seika_notice_throttle_is_independent_and_preserves_assignments() {
                 .reply(Reply::Body(StatusCode::INTERNAL_SERVER_ERROR, Vec::new()));
         } else if time != 1 {
             let server = if time >= 29 { &alternate } else { &f.seika };
-            server.reply(Reply::Body(StatusCode::INTERNAL_SERVER_ERROR, Vec::new()));
+            server.fail_save2_twice();
         }
         f.app.draw_index(match time {
             0 => 2,
@@ -2041,7 +2173,7 @@ async fn seika_notice_throttle_is_independent_and_preserves_assignments() {
             }
         }
     }
-    assert_eq!(alternate.take().len(), 3);
+    assert_eq!(alternate.take().len(), 6);
 }
 
 pub(super) fn reactions(app: &AppHarness) -> Vec<(String, Value)> {
@@ -2178,10 +2310,7 @@ async fn seika_bouyomi_hybrid_failure_falls_back_to_web_speech_not_bouyomi() {
         fallback_voice(&f).await;
         let warning = match case {
             "500" => {
-                f.seika.reply(Reply::Body(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    b"unavailable".to_vec(),
-                ));
+                f.seika.fail_save2_twice();
                 "badStatus"
             }
             "disconnect" => {
@@ -2212,6 +2341,8 @@ async fn seika_bouyomi_hybrid_failure_falls_back_to_web_speech_not_bouyomi() {
         let _ = notice(&f.app, "assistantSeika", warning);
         if case == "missing" {
             assert!(f.seika.take().is_empty());
+        } else if case == "500" {
+            assert_retried_post(f.seika.take(), 12, TEXT, json!({"speed":1.1,"volume":0}));
         } else {
             assert_post(f.seika.take(), 12, TEXT, json!({"speed":1.1,"volume":0}));
         }
@@ -2386,8 +2517,7 @@ async fn seika_bouyomi_hybrid_reactions_follow_output_kind() {
     assert!(reactions(&f.app).is_empty());
     playback(&f.app, &event, "ended", 80).await;
     f.drain_wav().await;
-    f.seika
-        .reply(Reply::Body(StatusCode::INTERNAL_SERVER_ERROR, Vec::new()));
+    f.seika.fail_save2_twice();
     let delivery = f.app.hold_web_speech_delivery();
     f.enqueue("yukari", "Fallback").await;
     delivery.wait_until_entered().await;

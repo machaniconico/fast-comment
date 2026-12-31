@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::seika_launcher::{Recovery, Request};
 use super::queue::{PushResult, TtsJob, TtsQueueCore};
+use super::seika_launcher::{Recovery, Request};
 use super::{
     channel_allows_tts, SpeakContext, SpeechOutput, TtsDispatcher, TtsQueueItem,
     TtsQueueStatePayload, TtsSink,
@@ -477,7 +477,10 @@ pub async fn run_tts_worker<S: Into<WorkerSnapshot>>(
                 gate.notified().await;
             }
         }
-        if !wait_before_dispatch && matches!(output, SpeechOutput::Audio { .. }) && !wait_for_audio.await {
+        if !wait_before_dispatch
+            && matches!(output, SpeechOutput::Audio { .. })
+            && !wait_for_audio.await
+        {
             continue;
         }
         if cancel.is_cancelled() {
@@ -496,7 +499,11 @@ pub async fn run_tts_worker<S: Into<WorkerSnapshot>>(
             continue;
         }
         if let (Some(test), SpeechOutput::Nothing) = (target, &output) {
-            sink.backend_notice(test.backend, "testFailed", "指定した音声でテスト読み上げに失敗しました".into());
+            sink.backend_notice(
+                test.backend,
+                "testFailed",
+                "指定した音声でテスト読み上げに失敗しました".into(),
+            );
         }
         for notice in notices {
             if let Some((backend, code)) = dispatcher.notice_metadata.take() {
@@ -526,7 +533,9 @@ pub async fn run_tts_worker<S: Into<WorkerSnapshot>>(
                         router.register_audio(
                             id,
                             speaker,
-                            amplitudes.unwrap_or_default(),
+                            super::wav::normalize_lip_sync_amplitudes(
+                                amplitudes.as_deref().unwrap_or_default(),
+                            ),
                             reaction,
                         );
                     }
@@ -568,11 +577,17 @@ mod tests {
         cfg.tts.backend = TtsBackendKind::Bouyomi;
         cfg.tts.options.bouyomi_host = " A ".into();
         cfg.tts.options.bouyomi_port = 50001;
-        assert_eq!(shared.pause_target_endpoints(&cfg, true), [("A".into(), 50001)]);
+        assert_eq!(
+            shared.pause_target_endpoints(&cfg, true),
+            [("A".into(), 50001)]
+        );
 
         cfg.tts.backend = TtsBackendKind::None;
         assert!(shared.pause_target_endpoints(&cfg, true).is_empty());
-        assert_eq!(shared.pause_target_endpoints(&cfg, false), [("A".into(), 50001)]);
+        assert_eq!(
+            shared.pause_target_endpoints(&cfg, false),
+            [("A".into(), 50001)]
+        );
         assert!(shared.pause_target_endpoints(&cfg, false).is_empty());
     }
 
@@ -586,7 +601,10 @@ mod tests {
         shared.pause_target_endpoints(&cfg, true);
         cfg.tts.options.bouyomi_host = "B".into();
         cfg.tts.options.bouyomi_port = 50002;
-        assert_eq!(shared.pause_target_endpoints(&cfg, true), [("B".into(), 50002)]);
+        assert_eq!(
+            shared.pause_target_endpoints(&cfg, true),
+            [("B".into(), 50002)]
+        );
         assert_eq!(
             shared.pause_target_endpoints(&cfg, false),
             [("A".into(), 50001), ("B".into(), 50002)]
@@ -800,6 +818,7 @@ mod tests {
                                     s.release.notified().await;
                                     (StatusCode::OK, wav(10))
                                 }
+                                ("recovery-503", 2) => (StatusCode::SERVICE_UNAVAILABLE, vec![]),
                                 ("ready", 2) => (StatusCode::OK, wav(10)),
                                 _ => (StatusCode::NOT_FOUND, vec![]),
                             }
@@ -815,7 +834,9 @@ mod tests {
                             match mode {
                                 "probe" => std::future::pending().await,
                                 "probe-auth" => (StatusCode::FORBIDDEN, Json(json!({}))),
-                                "retry" => (StatusCode::OK, Json(json!([{"cid":0}]))),
+                                "retry" | "recovery-503" => {
+                                    (StatusCode::OK, Json(json!([{"cid":0}])))
+                                }
                                 "ready" if n > 0 => (StatusCode::OK, Json(json!({"0":{}}))),
                                 _ => (StatusCode::OK, Json(json!([{"cid":1}]))),
                             }
@@ -915,6 +936,18 @@ mod tests {
             assert!(os.spawns.lock().unwrap()[0].ends_with("音 声.EXE"));
             assert!(r.sink.speech.lock().unwrap().is_empty());
             assert!(r.sink.notices.lock().unwrap().is_empty());
+            r.stop().await;
+            task.abort();
+        }
+
+        #[tokio::test]
+        async fn recovery_503_falls_back_without_a_third_save2() {
+            let (url, api, task) = server("recovery-503").await;
+            let (_dir, r, _) = start(&url, false);
+            r.push("cold");
+            until(|| r.sink.speech.lock().unwrap().len() == 1).await;
+            assert_eq!(api.probes.load(SeqCst), 1);
+            assert_eq!(api.posts.lock().unwrap().len(), 2);
             r.stop().await;
             task.abort();
         }
@@ -1062,9 +1095,11 @@ mod tests {
             r.shared.skip_current(&*r.sink);
             until(|| r.shared.recovery.lock().unwrap().is_none()).await;
             tokio::time::advance(Duration::from_millis(100)).await;
+            // Keep virtual time from racing ahead of the real loopback response.
+            tokio::time::resume();
             r.push("second");
             until(|| api.posts.lock().unwrap().len() >= 4).await;
-            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             api.release.notify_one();
             until(|| r.sink.audio.lock().unwrap().len() == 1).await;
 

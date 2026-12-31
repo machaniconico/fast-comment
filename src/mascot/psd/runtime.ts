@@ -1,6 +1,7 @@
 import { assetUrl, type Model } from '../live2d/contract.ts'
 import { mapParameters, DEFAULT_RIG, type Animation } from '../live2d/paramMapping.ts'
 import type { LayoutInset } from '../live2d/renderer'
+import type { MascotId } from '../../lib/ipc.ts'
 import type { PsdAssets } from './decode.ts'
 import { createLayerAdapter } from './layerAdapter.ts'
 import { advancePsdMouthStage, createPsdMouthStageTracker } from './rig.ts'
@@ -20,7 +21,7 @@ const wave = (time: number, period: number) => Math.sin((time % period) / period
 
 export function computePsdMotion(idleTimeSeconds: number, speechAmplitude: number, nodDegrees: number): PsdMotion {
   const time = Math.max(0, finiteOrZero(idleTimeSeconds))
-  const idleMix = 0.9 * clamp01(time / 0.25)
+  const idleMix = 0.81 * clamp01(time / 0.25)
   const secondary = wave(time, 7.1)
   const breath = (0.90 * wave(time, 3.6) + 0.10 * secondary) * idleMix
   const sway = (0.85 * wave(time, 4.8) - 0.15 * secondary) * idleMix
@@ -37,8 +38,8 @@ export function computePsdMotion(idleTimeSeconds: number, speechAmplitude: numbe
   }
 }
 
-export function createPsdAnimation(start: number, random = Math.random, expressionsEnabled = () => true) {
-  const mouth = createPsdMouthStageTracker()
+export function createPsdAnimation(start: number, random = Math.random, expressionsEnabled = () => true, character?: MascotId) {
+  const mouth = createPsdMouthStageTracker(character === 'yukari')
   let previous = start
   const interval = () => 3000 + 2000 * random()
   let nextBlink = start + interval()
@@ -55,7 +56,7 @@ export function createPsdAnimation(start: number, random = Math.random, expressi
 
 export function mountPsdModel(canvas: HTMLCanvasElement, model: Model, getAnimation: () => Animation,
   onError: (message: string) => void, onResizeInset: (inset: LayoutInset) => void,
-  expressionsEnabled = () => true) {
+  expressionsEnabled = () => true, character?: MascotId) {
   const controller = new AbortController()
   const { signal } = controller
   let worker: Worker | undefined
@@ -94,7 +95,7 @@ export function mountPsdModel(canvas: HTMLCanvasElement, model: Model, getAnimat
       if (signal.aborted) return dispose()
       try {
         adapter = createLayerAdapter(canvas, data, onResizeInset)
-        const sample = createPsdAnimation(performance.now(), Math.random, expressionsEnabled)
+        const sample = createPsdAnimation(performance.now(), Math.random, expressionsEnabled, character)
         function draw(now: number) {
           if (!adapter) return
           try {

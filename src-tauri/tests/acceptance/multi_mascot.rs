@@ -109,6 +109,14 @@ fn different_rows() -> Value {
 fn multi_mascot_config_defaults_are_off_and_keep_voicevox_speaker_one() {
     let dir = tempdir().unwrap();
     let from_json = config(json!({}));
+    let fresh = AppConfig::load(dir.path()).unwrap();
+    assert_eq!(fresh, AppConfig::default());
+    assert_eq!(fresh.mascot.reaction_mode, SpeakerOnly);
+    assert!(!fresh.mascot.expressions_enabled);
+    assert_eq!(fresh.mascot.characters, from_json.mascot.characters);
+    assert_eq!(fresh.tts.options.voicevox_speaker, 1);
+    assert!(fresh.tts.options.zundamon_style);
+    fs::write(AppConfig::path_in(dir.path()), "{}").unwrap();
     assert_eq!(AppConfig::load(dir.path()).unwrap(), from_json);
     assert_eq!(from_json.mascot.repeat_mode, Random);
     assert_eq!(from_json.mascot.reaction_mode, AllVisible);
@@ -1188,7 +1196,7 @@ fn multi_mascot_config_error_reports_path_without_value_and_keeps_existing_paths
     assert!(details.contains("mascot.characters.metan.enabled"), "{details}");
     assert!(!details.contains("input-key-7a274"), "{details}");
     assert!(!details.contains(marker), "{details}");
-    assert_eq!(AppConfig::load_or_preserve(dir.path()), config(json!({})));
+    assert_eq!(AppConfig::load_or_preserve(dir.path()), AppConfig::default());
     assert!(!path.exists());
     let entries: Vec<_> = fs::read_dir(dir.path()).unwrap()
         .map(|entry| entry.unwrap()).collect();

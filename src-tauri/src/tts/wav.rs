@@ -77,7 +77,28 @@ pub fn wav_duration(bytes: &[u8]) -> Option<Duration> {
     ))
 }
 
-/// PCM の各 20ms 区間で、全チャンネルの絶対値のピークを 0..=255 に量子化する。
+/// 発話単位で口パク用のピークだけを補正する。小さなノイズは増幅しない。
+pub fn normalize_lip_sync_amplitudes(peaks: &[u8]) -> Vec<u8> {
+    let peak = peaks.iter().copied().max().unwrap_or(0);
+    if peak <= 8 {
+        return vec![0; peaks.len()];
+    }
+    if peak >= 166 {
+        return peaks.to_vec();
+    }
+    // min(166 / d, 3.2) を分数で保持し、ちょうど 0.5 の境界も正確に四捨五入する。
+    let d = u64::from(peak - 8);
+    let (num, den) = if d <= 51 { (16, 5) } else { (166, d) };
+    peaks
+        .iter()
+        .map(|p| {
+            let x = u64::from(p.saturating_sub(8));
+            ((2 * num * x + den) / (2 * den)).min(255) as u8
+        })
+        .collect()
+}
+
+/// PCM / IEEE Float の各 20ms 区間で、全チャンネルの絶対値のピークを 0..=255 に量子化する。
 pub fn wav_amplitudes(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut format = None;
     scan_chunks(bytes, |id, chunk| {
@@ -90,18 +111,26 @@ pub fn wav_amplitudes(bytes: &[u8]) -> Option<Vec<u8>> {
         Some(())
     })?;
     let format = format?;
-    if u16_at(format, 0)? != 1 {
-        return None;
-    }
+    let is_float = match u16_at(format, 0)? {
+        1 => false,
+        3 => true,
+        _ => return None,
+    };
     let channels = u32::from(u16_at(format, 2)?);
     let rate = u32_at(format, 4)?;
+    let byte_rate = u32_at(format, 8)?;
     let block = u32::from(u16_at(format, 12)?);
     let bits = u16_at(format, 14)?;
-    if !matches!(bits, 8 | 16 | 24 | 32)
+    let supported_bits = if is_float {
+        matches!(bits, 32 | 64)
+    } else {
+        matches!(bits, 8 | 16 | 24 | 32)
+    };
+    if !supported_bits
         || channels == 0
         || rate == 0
         || block != channels * u32::from(bits / 8)
-        || rate.checked_mul(block)? != u32_at(format, 8)?
+        || rate.checked_mul(block)? != byte_rate
     {
         return None;
     }
@@ -127,9 +156,13 @@ pub fn wav_amplitudes(bytes: &[u8]) -> Option<Vec<u8>> {
             if envelope.len() <= point {
                 envelope.resize(point + 1, 0);
             }
-            let peak = frame.chunks_exact(width).map(pcm_magnitude).max()?;
-            let quantized = (u64::from(peak) * 255 + full_scale / 2) / full_scale;
-            envelope[point] = envelope[point].max(quantized as u8);
+            let quantized = if is_float {
+                frame.chunks_exact(width).map(float_magnitude).max()?
+            } else {
+                let peak = frame.chunks_exact(width).map(pcm_magnitude).max()?;
+                ((u64::from(peak) * 255 + full_scale / 2) / full_scale) as u8
+            };
+            envelope[point] = envelope[point].max(quantized);
             frames += 1;
         }
         Some(())
@@ -147,9 +180,49 @@ fn pcm_magnitude(sample: &[u8]) -> u32 {
     }
 }
 
+fn float_magnitude(sample: &[u8]) -> u8 {
+    let value = match *sample {
+        [a, b, c, d] => f32::from_le_bytes([a, b, c, d]) as f64,
+        [a, b, c, d, e, f, g, h] => f64::from_le_bytes([a, b, c, d, e, f, g, h]),
+        _ => unreachable!("validated float sample size"),
+    };
+    if value.is_finite() {
+        (value.abs().min(1.0) * 255.0).round() as u8
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lip_sync_gain_respects_noise_floor_cap_and_loud_utterances() {
+        use super::normalize_lip_sync_amplitudes as normalize;
+        assert!(normalize(&[]).is_empty());
+        assert_eq!(normalize(&[0, 0]), [0, 0]);
+        assert_eq!(normalize(&[0, 7, 8]), [0, 0, 0]);
+        assert_eq!(normalize(&[8, 9]), [0, 3]);
+        assert_eq!(normalize(&[0, 8, 36, 62]), [0, 0, 86, 166]);
+        assert_eq!(normalize(&[59]), [163]);
+        assert_eq!(normalize(&[60]), [166]);
+        assert_eq!(normalize(&[62, 80]), [125, 166]);
+        assert_eq!(normalize(&[109, 36, 0]), [166, 46, 0]);
+        assert_eq!(normalize(&[8, 36, 165]), [0, 30, 166]);
+        for peak in [166, 255] {
+            let peaks = [0, 8, 36, peak];
+            assert_eq!(normalize(&peaks), peaks);
+        }
+    }
+
+    #[test]
+    fn quiet_float32_peaks_stay_raw_until_playback_registration() {
+        let wav = synthetic_pcm(3, 50, 1, 32, &[&0.2439_f32.to_le_bytes()]);
+        let raw = wav_amplitudes(&wav).unwrap();
+        assert_eq!(raw, [62]);
+        assert_eq!(normalize_lip_sync_amplitudes(&raw), [166]);
+    }
 
     fn chunk(wav: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
         wav.extend_from_slice(id);
@@ -283,11 +356,78 @@ mod tests {
         assert_eq!(wav_amplitudes(&wav[..wav.len() - 1]), None);
 
         let float = synthetic_pcm(3, 50, 1, 32, &[&[0; 4]]);
-        assert_eq!(wav_amplitudes(&float), None);
+        assert_eq!(wav_amplitudes(&float), Some(vec![0]));
         assert_eq!(wav_duration(&float), Some(Duration::from_millis(20)));
+        for unsupported in [
+            synthetic_pcm(6, 50, 1, 32, &[&[0; 4]]),
+            synthetic_pcm(3, 50, 1, 16, &[&[0; 2]]),
+        ] {
+            assert_eq!(wav_amplitudes(&unsupported), None);
+        }
         let unaligned = synthetic_pcm(1, 100, 2, 16, &[&[0; 3]]);
         assert_eq!(wav_amplitudes(&unaligned), None);
         let empty = synthetic_pcm(1, 100, 2, 16, &[&[]]);
         assert_eq!(wav_amplitudes(&empty), None);
+    }
+
+    #[test]
+    fn float_envelope_quantizes_boundaries_and_non_finite_samples_in_separate_windows() {
+        for bits in [32_u16, 64_u16] {
+            let values = [
+                0.0_f64,
+                -0.0,
+                0.5,
+                -0.5,
+                1.0,
+                -1.0,
+                1.5,
+                -1.5,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            let mut data = Vec::new();
+            for value in values {
+                match bits {
+                    32 => data.extend_from_slice(&(value as f32).to_le_bytes()),
+                    64 => data.extend_from_slice(&value.to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            let wav = synthetic_pcm(3, 50, 1, bits, &[&data]);
+            assert_eq!(
+                wav_amplitudes(&wav),
+                Some(vec![0, 0, 128, 128, 255, 255, 255, 255, 0, 0, 0]),
+                "bits={bits}"
+            );
+        }
+    }
+
+    #[test]
+    fn float_envelope_rejects_invalid_bits_alignment_rate_and_partial_frames() {
+        let bytes = [0_u8; 8];
+        for bits in [8_u16, 16, 24] {
+            let wav = synthetic_pcm(3, 50, 1, bits, &[&bytes[..usize::from(bits / 8)]]);
+            assert_eq!(wav_amplitudes(&wav), None, "bits={bits}");
+        }
+        for format in [0_u16, 2, 6, 0xfffe] {
+            let wav = synthetic_pcm(format, 50, 1, 32, &[&[0; 4]]);
+            assert_eq!(wav_amplitudes(&wav), None, "format={format}");
+        }
+        let valid = synthetic_pcm(3, 50, 1, 32, &[&[0; 4]]);
+        let mut bad_align = valid.clone();
+        bad_align[44..46].copy_from_slice(&8_u16.to_le_bytes());
+        assert_eq!(wav_amplitudes(&bad_align), None);
+        let mut bad_rate = valid.clone();
+        bad_rate[40..44].copy_from_slice(&(50_u32 * 4 + 1).to_le_bytes());
+        assert_eq!(wav_amplitudes(&bad_rate), None);
+        let mut zero_channels = valid.clone();
+        zero_channels[34..36].copy_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(wav_amplitudes(&zero_channels), None);
+        let mut zero_rate = valid.clone();
+        zero_rate[36..40].copy_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(wav_amplitudes(&zero_rate), None);
+        let partial = synthetic_pcm(3, 50, 1, 32, &[&[0; 5]]);
+        assert_eq!(wav_amplitudes(&partial), None);
     }
 }

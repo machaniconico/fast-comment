@@ -20,7 +20,32 @@ fn default_row() -> Value {
 }
 
 #[tokio::test]
-async fn multi_mascot_config_defaults_are_off_and_keep_voicevox_speaker_one() {
+async fn new_profile_uses_localhost_without_credentials_or_enabled_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fast_comment_lib::acceptance::AppHarness::open(dir.path()).await.unwrap();
+    let state = get(&app).await;
+    let cfg = &state["config"];
+    for id in CHARACTERS {
+        assert_eq!(cfg["mascot"]["characters"][id], default_row());
+    }
+    assert_eq!(cfg["mascot"]["expressionsEnabled"], false);
+    assert_eq!(cfg["mascot"]["reactionMode"], "speakerOnly");
+    assert_eq!(cfg["tts"]["enabled"], true);
+    assert_eq!(cfg["tts"]["backend"], "webSpeech");
+    let options = &cfg["tts"]["options"];
+    assert_eq!(options["assistantSeikaUrl"], "http://localhost:7180");
+    assert_eq!(options["assistantSeikaEffects"], json!({"speed":0.85,"volume":1.2,"intonation":1.5}));
+    assert_eq!(options["masterVolume"], json!(0.7_f32));
+    assert_eq!(options["readName"], false);
+    assert_eq!(options["zundamonStyle"], true);
+    assert_eq!(options["assistantSeikaPath"], "");
+    assert_eq!(options["voiceroid2Path"], "");
+    assert!(options["assistantSeikaCid"].is_null());
+    assert_eq!(state["assistantSeikaPasswordConfigured"], false);
+}
+
+#[tokio::test]
+async fn legacy_empty_config_keeps_previous_defaults() {
     let (_dir, app) = load(&json!({})).await;
     let state = get(&app).await;
     let cfg = &state["config"];
@@ -31,6 +56,11 @@ async fn multi_mascot_config_defaults_are_off_and_keep_voicevox_speaker_one() {
         assert_eq!(cfg["live2d"]["modelIds"].get(id), Some(&Value::Null));
     }
     let options = &cfg["tts"]["options"];
+    assert_eq!(cfg["mascot"]["expressionsEnabled"], true);
+    assert_eq!(cfg["mascot"]["reactionMode"], "allVisible");
+    assert_eq!(options["readName"], true);
+    assert_eq!(options["zundamonStyle"], false);
+    assert!(options.get("masterVolume").is_none());
     assert_eq!(options["voicevoxSpeaker"], 1);
     assert_eq!(options["assistantSeikaUrl"], "http://127.0.0.1:7180");
     assert_eq!(options["assistantSeikaUsername"], "SeikaServerUser");

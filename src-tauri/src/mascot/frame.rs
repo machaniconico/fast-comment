@@ -465,7 +465,9 @@ mod tests {
     #[test]
     fn frames_capture_expression_epoch_across_expression_toggles() {
         let mut router = MascotFrameRouter::default();
-        let mut state = window::MascotSnapshot::from_config(MascotId::Metan, &Default::default());
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mascot.expressions_enabled = true;
+        let mut state = window::MascotSnapshot::from_config(MascotId::Metan, &cfg);
         let now = Instant::now();
         let [before_off, off, after_on] = [true, false, true].map(|expressions_enabled| {
             state.update(

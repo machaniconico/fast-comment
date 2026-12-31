@@ -882,7 +882,7 @@ pub struct TtsOptions {
     pub assistant_seika_path: String,
     #[serde(default)]
     pub voiceroid2_path: String,
-    #[serde(default = "crate::tts::seika::default_url")]
+    #[serde(default = "crate::tts::seika::legacy_url")]
     pub assistant_seika_url: String,
     #[serde(default = "crate::tts::seika::default_user")]
     pub assistant_seika_username: String,
@@ -997,7 +997,7 @@ impl std::fmt::Debug for TtsOptions {
 impl Default for TtsOptions {
     fn default() -> Self {
         TtsOptions {
-            assistant_seika_url: crate::tts::seika::default_url(),
+            assistant_seika_url: crate::tts::seika::legacy_url(),
             assistant_seika_username: crate::tts::seika::default_user(),
             assistant_seika_effects: Default::default(),
             assistant_seika_cid: None,
@@ -1916,7 +1916,22 @@ impl Default for AppConfig {
             poll: crate::poll::PollPreferences::default(),
             effects: EffectsConfig::default(),
             welcome: WelcomeConfig::default(),
-            tts: TtsConfig::default(),
+            // 新規プロファイルだけに適用し、下位の Default は旧設定の欠落補完用に保つ。
+            tts: TtsConfig {
+                options: TtsOptions {
+                    assistant_seika_url: crate::tts::seika::default_url(),
+                    assistant_seika_effects: [
+                        ("speed".into(), 0.85),
+                        ("volume".into(), 1.2),
+                        ("intonation".into(), 1.5),
+                    ].into(),
+                    master_volume: Some(0.7),
+                    read_name: false,
+                    zundamon_style: true,
+                    ..TtsOptions::default()
+                },
+                ..TtsConfig::default()
+            },
             moderation: ModerationConfig::default(),
             ui: UiConfig::default(),
             participation: ParticipationConfig::default(),
@@ -1928,7 +1943,11 @@ impl Default for AppConfig {
             x_post: XPostConfig::default(),
             twitcasting: TwitcastingConfig::default(),
             sound_effects: Default::default(),
-            mascot: Default::default(),
+            mascot: MascotConfig {
+                expressions_enabled: false,
+                reaction_mode: MascotReactionMode::SpeakerOnly,
+                ..MascotConfig::default()
+            },
             live2d: Default::default(),
         }
     }
@@ -2096,13 +2115,12 @@ impl AppConfig {
 
     /// IPC の入力値はエラー文に含めない。
     pub(crate) fn from_config_update(mut value: serde_json::Value) -> Result<Self, String> {
-        Self::validate_seika(&mut value,true)?;
+        let invalid_field = |field: String| format!("設定の形式が不正です (項目 {field})");
+        Self::validate_seika(&mut value, true).map_err(invalid_field)?;
         if value.pointer("/tts/options/masterVolume").is_some_and(|v| !v.is_number()) {
-            return Err("設定の形式が不正です (項目 tts.options.masterVolume)".into());
+            return Err(invalid_field("tts.options.masterVolume".into()));
         }
-        let config = Self::decode(value).map_err(|field| {
-            format!("設定の形式が不正です (項目 {field})")
-        })?;
+        let config = Self::decode(value).map_err(invalid_field)?;
         if config.tts.options.dictionary.len() > MAX_TTS_DICTIONARY_ENTRIES {
             return Err(TTS_DICTIONARY_ENTRY_LIMIT_ERROR.into());
         }
@@ -2544,7 +2562,7 @@ mod tests {
         }
         assert_eq!(
             AppConfig::from_config_update(serde_json::json!({})).unwrap(),
-            AppConfig::default()
+            serde_json::from_str::<AppConfig>("{}").unwrap()
         );
     }
 
@@ -2708,7 +2726,7 @@ mod tests {
                 enabled:true,
                 backend: TtsBackendKind::Voicevox,
                 options: TtsOptions {
-                    assistant_seika_url: crate::tts::seika::default_url(),
+                    assistant_seika_url: crate::tts::seika::legacy_url(),
                     assistant_seika_username: crate::tts::seika::default_user(),
                     assistant_seika_effects: Default::default(),
                     assistant_seika_cid: None,
@@ -3057,7 +3075,13 @@ mod tests {
         assert_eq!(cfg.tts.options.web_speech_volume, 1.0);
         assert_eq!(cfg.tts.options.web_speech_voice, default_web_speech_voice());
         assert_eq!(cfg.tts.options.web_speech_voice, "");
-        assert_eq!(cfg.tts.options.read_name, default_true());
+        assert!(cfg.tts.enabled);
+        assert!(!cfg.tts.options.read_name);
+        assert!(cfg.tts.options.zundamon_style);
+        assert_eq!(cfg.tts.options.master_volume, Some(0.7));
+        assert_eq!(cfg.tts.options.assistant_seika_url, "http://localhost:7180");
+        assert_eq!(serde_json::json!(cfg.tts.options.assistant_seika_effects),
+            serde_json::json!({"speed":0.85,"volume":1.2,"intonation":1.5}));
         assert_eq!(cfg.tts.options.omit_url, default_true());
         assert_eq!(cfg.tts.options.strip_emoji, default_true());
         assert_eq!(cfg.tts.options.max_length, default_max_read_len());
@@ -3277,8 +3301,58 @@ mod tests {
     }
 
     #[test]
-    fn mascot_expressions_default_on_and_roundtrip_off() {
-        assert!(AppConfig::default().mascot.expressions_enabled);
+    fn legacy_seika_url_and_password_stay_paired() {
+        for options in [serde_json::json!({}), serde_json::json!({"assistantSeikaUrl":"  "})] {
+            let saved: AppConfig = serde_json::from_value(serde_json::json!({
+                "tts":{"options":options}, "credentials":{"assistantSeikaPassword":"test"}
+            })).unwrap();
+            assert_eq!(saved.tts.options.assistant_seika_url, "http://127.0.0.1:7180");
+            let mut next = AppConfig::from_config_update(serde_json::json!({
+                "tts":{"options":{"assistantSeikaUrl":""}}
+            })).unwrap();
+            assert_eq!(next.tts.options.assistant_seika_url, "http://localhost:7180");
+            assert!(crate::tts::seika::set_password(&saved, &mut next, None).is_err());
+        }
+    }
+
+    #[test]
+    fn seika_settings_reject_positional_arrays() {
+        let dir = tempfile::tempdir().unwrap();
+        for (input, field) in [
+            (
+                r#"[{},{},[],{},{},{},{},{},{},[true,"assistantSeika",["","",""]]]"#,
+                ".",
+            ),
+            (
+                r#"{"tts":[true,"assistantSeika",{"assistantSeikaUrl":"","assistantSeikaCid":0}],"credentials":{"assistantSeikaPassword":"test"}}"#,
+                "tts",
+            ),
+            (
+                r#"{"tts":{"options":["","","  "]},"credentials":{"assistantSeikaPassword":"test"}}"#,
+                "tts.options",
+            ),
+        ] {
+            for strict in [false, true] {
+                let mut data = serde_json::from_str(input).unwrap();
+                assert_eq!(
+                    AppConfig::validate_seika(&mut data, strict).unwrap_err(),
+                    field
+                );
+            }
+
+            std::fs::write(AppConfig::path_in(dir.path()), input).unwrap();
+            let err = AppConfig::load(dir.path()).unwrap_err();
+            assert_eq!(err.downcast_ref::<ConfigFieldError>().unwrap().0, field);
+
+            let err = AppConfig::from_config_update(serde_json::from_str(input).unwrap())
+                .unwrap_err();
+            assert_eq!(err, format!("設定の形式が不正です (項目 {field})"));
+        }
+    }
+
+    #[test]
+    fn mascot_expressions_legacy_default_on_and_roundtrip_off() {
+        assert!(!AppConfig::default().mascot.expressions_enabled);
         let mut config = AppConfig::from_config_update(serde_json::json!({
             "mascot": {"characters": {}}
         })).unwrap();
@@ -4388,6 +4462,9 @@ impl AppConfig {
     pub(crate) fn validate_seika(data: &mut serde_json::Value, strict: bool) -> Result<(), String> {
         use crate::tts::seika;
         use serde_json::Value;
+        if !data.is_object() {
+            return Err(".".into());
+        }
         let cid = |v: &Value, path: String| -> Result<(), String> {
             if !v.is_null() && !v.as_u64().is_some_and(|n| n <= u32::MAX as u64) {
                 return Err(path);
@@ -4433,15 +4510,19 @@ impl AppConfig {
                 return Err("credentials.assistantSeikaPassword".into());
             }
         }
-        if let Some(o) = data.pointer_mut("/tts/options") {
-            cid(
-                &o["assistantSeikaCid"],
-                "tts.options.assistantSeikaCid".into(),
-            )?;
+        let Some(tts) = data.get_mut("tts") else {
+            return Ok(());
+        };
+        let tts = tts.as_object_mut().ok_or("tts")?;
+        if let Some(options) = tts.get_mut("options") {
+            let o = options.as_object_mut().ok_or("tts.options")?;
+            if let Some(v) = o.get("assistantSeikaCid") {
+                cid(v, "tts.options.assistantSeikaCid".into())?;
+            }
             for (key, normalize) in [
                 (
                     "assistantSeikaUrl",
-                    seika::origin as fn(&str) -> Option<String>,
+                    if strict { seika::origin } else { seika::stored_origin } as fn(&str) -> Option<String>,
                 ),
                 ("assistantSeikaUsername", seika::username),
             ] {
