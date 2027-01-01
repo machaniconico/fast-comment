@@ -140,7 +140,18 @@ function defaultBackend(page: Page) {
 }
 
 function assignment(page: Page, id: Character) {
-  return settings(page).getByRole('combobox', { name: characters[id] + 'の割当', exact: true })
+  return settings(page).locator('#tts-assignment-' + id)
+}
+
+async function openTtsRow(page: Page, id: Character) {
+  const toggle = settings(page).locator('#tts-toggle-' + id)
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click()
+  return settings(page).locator(`[data-tts-character="${id}"]`)
+}
+
+async function assign(page: Page, id: Character, backend: string) {
+  await openTtsRow(page, id)
+  await assignment(page, id).selectOption(backend)
 }
 
 function savedAction(page: Page, name: RegExp) {
@@ -202,11 +213,16 @@ async function assertUniqueIds(page: Page, controls: Locator) {
 
 async function mascotRow(page: Page, id: Character) {
   const section = page.locator('#settings-mascot')
-  const label = section.getByText(characters[id], { exact: true })
-  if (!await label.isVisible()) {
-    await section.getByRole('button', { name: /マスコット/ }).first().click()
-  }
-  return label.locator('..')
+  const row = section.locator(`[data-mascot-character="${id}"]`)
+  if (!await row.isVisible()) await section.locator('.section-toggle').click()
+  return row
+}
+
+async function openMascotSetup(page: Page) {
+  const row = await mascotRow(page, 'yukari')
+  const toggle = row.locator('#mascot-toggle-yukari')
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click()
+  return row.locator('#setup-yukari')
 }
 
 async function openChannelDialog(page: Page, entry: 'settings' | 'chip') {
@@ -263,10 +279,10 @@ test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', 
   await defaultBackend(page).selectOption('webSpeech')
   await expect(quick).toBeVisible()
 
-  await assignment(page, 'zundamon').selectOption('assistantSeika')
-  await assignment(page, 'metan').selectOption('bouyomi')
-  await assignment(page, 'tsumugi').selectOption('assistantSeika')
-  await assignment(page, 'yukari').selectOption('voicevox')
+  await assign(page, 'zundamon', 'assistantSeika')
+  await assign(page, 'metan', 'bouyomi')
+  await assign(page, 'tsumugi', 'assistantSeika')
+  await assign(page, 'yukari', 'voicevox')
   await expect(tabs(page).getByRole('tab')).toHaveText(['Web Speech', 'AssistantSeika', '棒読みちゃん', 'VOICEVOX 系'])
   await expect(tts.locator('[role=tabpanel]')).toHaveCount(4)
   await expect(tts.getByLabel(webLabel)).toBeVisible()
@@ -277,8 +293,8 @@ test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', 
   await expect(tts.getByText(/棒読みちゃん.*(重な|同時)|(?:重な|同時).*棒読みちゃん/)).toBeVisible()
 
   for (const id of Object.keys(characters) as Character[]) {
+    const row = await openTtsRow(page, id)
     await expect(assignment(page, id)).toHaveAccessibleName(characters[id] + 'の割当')
-    const row = tts.locator('[data-tts-character="' + id + '"]')
     await expect(row.getByText(characters[id], { exact: true })).toHaveCount(1)
     if (id !== 'yukari') {
       await expect(row.getByRole('checkbox', { name: characters[id], exact: true })).toBeVisible()
@@ -289,7 +305,7 @@ test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', 
   }
   await expect(tts.getByRole('combobox', { name: /バックエンド|読み上げ方式/ })).toHaveCount(1)
   for (const id of ['zundamon', 'yukari'] as const) {
-    const row = tts.locator('[data-tts-character="' + id + '"]')
+    const row = await openTtsRow(page, id)
     await expect(row.getByText(/共通.*声|共通.*話者|共通.*CID/).first()).toBeVisible()
   }
 
@@ -319,8 +335,7 @@ test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', 
   await openEngine(page, 'assistantSeika')
   await tts.locator('#seika-cid-0').fill('-5')
 
-  const yukari = await mascotRow(page, 'yukari')
-  await yukari.getByRole('button', { name: 'セットアップ' }).click()
+  await (await openMascotSetup(page)).click()
   const dialog = page.getByRole('dialog', { name: '結月ゆかりのセットアップ' })
   await expect(dialog.getByText(/現在のバックエンド.*Seika.*使わない/)).toBeVisible()
   await expect(seikaPanel(page)).toHaveCount(0)
@@ -342,6 +357,7 @@ test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', 
 test('settings_tts_keeps_default_and_assignment_edits_independent_across_save_and_discard', async ({ page }) => {
   await fixture(page, { assignments: { zundamon: 'bouyomi', yukari: 'voicevox' }, enabled: ['zundamon', 'yukari'] })
   await openSettings(page)
+  await openTtsRow(page, 'zundamon')
   const row = assignment(page, 'zundamon')
   await expect(row).toBeVisible()
   const inherit = await row.getByRole('option', { name: /既定に従う/ }).getAttribute('value')
@@ -361,6 +377,7 @@ test('settings_tts_keeps_default_and_assignment_edits_independent_across_save_an
   await savedAction(page, /^取消$|^キャンセル$|^元に戻す$/).click()
   await expect.poll(async () => (await calls(page, 'clear_config_preview')).length).toBeGreaterThan(cancelled)
   await openSettings(page)
+  await openTtsRow(page, 'zundamon')
   await expect(row).toHaveValue('bouyomi')
   await expect(defaultBackend(page)).toHaveValue('voicevox')
 
@@ -380,7 +397,7 @@ test('settings_tts_keeps_default_and_assignment_edits_independent_across_save_an
   expect(await writes()).toEqual(before)
   await expect(settings(page).getByLabel(seikaLabel)).toBeVisible()
   await expect(page.getByRole('spinbutton', { name: bouyomiLabel })).toHaveCount(0)
-  await savedAction(page, /^保存$|^適用$/).click()
+  await savedAction(page, /^保存$|^適用$/).press('Enter')
   await expect.poll(() => latestArgs(page, 'update_config')).toMatchObject({
     newConfig: {
       tts: { backend: 'none', options: { voicevoxEngine: 'aivisSpeech' } },
@@ -391,6 +408,8 @@ test('settings_tts_keeps_default_and_assignment_edits_independent_across_save_an
   await page.getByRole('tab', { name: /コメント/ }).first().click()
   await openSettings(page)
   await expect(defaultBackend(page)).toHaveValue('none')
+  await openTtsRow(page, 'zundamon')
+  await openTtsRow(page, 'yukari')
   await expect(row).toHaveValue('assistantSeika')
   await expect(assignment(page, 'yukari')).toHaveValue('voicevox')
   await expect(status).toBeVisible()
@@ -457,11 +476,11 @@ test('settings_tts_probe_and_speak_use_the_panel_target_and_ignore_late_results'
   await probe.click()
   await speak.click()
   await expect.poll(() => page.evaluate(() => (window as any).__multiBackendTts.speech.length)).toBe(2)
-  await assignment(page, 'yukari').selectOption('webSpeech')
+  await assign(page, 'yukari', 'webSpeech')
   await expect(settings(page).getByLabel(seikaLabel)).toHaveCount(0)
   await settleDeferred(page, 'probes', 3, { speakers: [{ cid: 5, name: '非表示後の話者' }] })
   await settleDeferred(page, 'speech', 1, '非表示後の読み上げ失敗', true)
-  await assignment(page, 'yukari').selectOption('assistantSeika')
+  await assign(page, 'yukari', 'assistantSeika')
   await openEngine(page, 'assistantSeika')
   await expect(seikaPanel(page).getByLabel(seikaLabel)).toHaveValue('http://127.0.0.1:7204')
   await expect(page.getByText(/非表示後の話者/)).toHaveCount(0)
@@ -484,11 +503,14 @@ test('settings_tts_retires_only_the_hidden_voicevox_probe', async ({ page }) => 
   await settleDeferred(page, 'vox', 0, { speakers: [{ id: 77, name: '古いモデル', style: '標準' }] })
   await expect(vox.locator('#tts-voicevox-speaker-select')).toHaveCount(0)
 
-  const row = tts.locator('[data-tts-character=zundamon]')
-  await row.getByRole('button').click()
+  const row = await openTtsRow(page, 'zundamon')
+  await row.locator('.row-probe').click()
   await expect(row.getByRole('status')).toHaveText('接続中…')
+  await row.locator('#tts-toggle-zundamon').click()
+  await expect(row.locator('.tts-mascot-probe-status')).toBeHidden()
   await openEngine(page, 'bouyomi')
   await settleDeferred(page, 'vox', 1, { speakers: [{ id: 3, name: '行の話者', style: '標準' }] })
+  await openTtsRow(page, 'zundamon')
   await expect(row.getByRole('status')).toHaveText('接続OK')
   await expect(row.locator('.row-voice')).toContainText('行の話者')
 
@@ -498,7 +520,7 @@ test('settings_tts_retires_only_the_hidden_voicevox_probe', async ({ page }) => 
   await settleDeferred(page, 'vox', 2, { speakers: [{ id: 8, name: '共通モデル', style: '標準' }] })
   await expect(defaultBackend(page)).toContainText('共通モデル')
   await expect(row.locator('.row-voice')).toContainText('行の話者')
-  await assignment(page, 'yukari').selectOption('assistantSeika')
+  await assign(page, 'yukari', 'assistantSeika')
   await defaultBackend(page).selectOption('voicevox:8')
   await openEngine(page, 'assistantSeika')
   await defaultBackend(page).selectOption('voicevox:8')
@@ -511,22 +533,22 @@ test('settings_tts_aivis_url_edits_preserve_default_voicevox_row_probes', async 
   const vox = await openEngine(page, 'voicevox')
   const url = vox.getByLabel('AivisSpeech エンジン URL')
   const backendProbe = vox.getByRole('button', { name: '接続・話者取得' })
-  const zundamon = settings(page).locator('[data-tts-character=zundamon]')
-  const metan = settings(page).locator('[data-tts-character=metan]')
+  const zundamon = await openTtsRow(page, 'zundamon')
+  const metan = await openTtsRow(page, 'metan')
   await page.evaluate(() => { (window as any).__multiBackendTts.holdVox = true })
 
   await backendProbe.click()
   await settleDeferred(page, 'vox', 0, { speakers: [{ id: 8, name: 'Aivis話者' }] })
   await expect(vox.getByLabel('話者一覧')).toContainText('Aivis話者')
 
-  await zundamon.getByRole('button').click()
+  await zundamon.locator('.row-probe').click()
   await expect.poll(() => latestArgs(page, 'probe_tts_engine')).toMatchObject({
     engine: 'voicevox', url: 'http://127.0.0.1:50021',
   })
   await settleDeferred(page, 'vox', 1, { speakers: [{ id: 3, name: '行のずんだもん' }] })
   await expect(zundamon.getByRole('status')).toHaveText('接続OK')
 
-  await metan.getByRole('button').click()
+  await metan.locator('.row-probe').click()
   await expect.poll(async () => (await calls(page, 'probe_tts_engine')).length).toBe(3)
   await url.fill('http://127.0.0.1:10102')
   await expect(vox.getByLabel('話者一覧')).toHaveCount(0)
@@ -574,7 +596,7 @@ test('settings_tts_channel_dialog_shows_all_used_voice_fields_and_preserves_hidd
 
   // Leave a settings draft active when entering through the chip. Its changed
   // engine membership must affect the dialog without committing the settings.
-  await assignment(page, 'zundamon').selectOption('webSpeech')
+  await assign(page, 'zundamon', 'webSpeech')
   await expect.poll(async () => (await latestArgs(page, 'preview_config'))?.patch).toMatchObject({
     mascot: { characters: { zundamon: { ttsBackend: 'webSpeech' } } },
   })
@@ -615,15 +637,33 @@ test('settings_tts_assignment_is_keyboard_operable_at_320_and_460px', async ({ b
           await appearance.selectOption(theme)
           await expect(page.locator('.app[data-theme="' + theme + '"]')).toBeVisible()
           const row = assignment(page, 'yukari')
-          await expect(row).toBeVisible()
-          await settings(page).locator('.row-probe').first().click()
-          await expect(settings(page).locator('.row-voice').first()).toContainText('長い話者名')
+          const tts = settings(page)
+          const order = Object.keys(characters) as Character[]
+          await expect(tts.locator('.tts-row-summary .character-name')).toHaveText(Object.values(characters))
+          await expect(tts.locator('.tts-row-summary .tts-assigned')).toHaveText(order.map(() => 'Web Speech'))
+          await expect(tts.locator('#tts-toggle-yukari')).toBeVisible()
+          await expect(tts.locator('[data-tts-character=yukari] [type=checkbox]')).toHaveCount(0)
+          await expect(tts.locator('[data-tts-character=yukari] .tts-static-state')).toHaveText('ON')
+          await expect(tts.locator('[id^=tts-detail-][hidden]')).toHaveCount(8)
           await defaultBackend(page).focus()
-          for (const id of Object.keys(characters) as Character[]) {
-            await tabTo(page, assignment(page, id))
+          for (const id of order) {
+            const toggle = tts.locator('#tts-toggle-' + id)
+            await tabTo(page, toggle)
+            await expect(assignment(page, id)).toBeHidden()
+            await expect(toggle).toHaveAttribute('aria-controls', 'tts-detail-' + id)
+            await page.keyboard.press(id === 'yukari' ? 'Space' : 'Enter')
+            await expect(toggle).toBeFocused()
+            await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+            await page.keyboard.press('Tab')
             await expect(assignment(page, id)).toBeFocused()
+            await page.keyboard.press('Shift+Tab')
+            await expect(toggle).toBeFocused()
           }
-          await tabTo(page, row, 'Shift+Tab')
+          await tts.locator('.row-probe').first().click()
+          await expect(tts.locator('.row-voice').first()).toContainText('長い話者名')
+          await tabTo(page, tts.locator('#tts-toggle-yukari'))
+          await page.keyboard.press('Tab')
+          await expect(row).toBeFocused()
           expect(await row.evaluate(element => element.matches(':focus-visible'))).toBe(true)
 
           const option = row.locator('option[value="assistantSeika"]')
@@ -696,6 +736,7 @@ test('settings_tts_assignment_is_keyboard_operable_at_320_and_460px', async ({ b
           await expect.poll(() => latestArgs(page, 'update_config')).toMatchObject({
             newConfig: { mascot: { characters: { yukari: { ttsBackend: 'webSpeech' } } } },
           })
+          await checkMascotLayout(page)
         } finally {
           await page.close()
         }
@@ -710,12 +751,34 @@ async function checkLayout(page: Page) {
   const overflow = await tts.locator('[role=tablist], .tts-mascot-voices, [data-tts-character], [role=tabpanel]:visible')
     .evaluateAll(nodes => nodes.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.outerHTML.slice(0, 90)))
   expect(overflow).toEqual([])
-  const small = await tts.locator('[role=tab], .tts-mascot-check, .tts-mascot-voices :is(select,button), summary:visible, [role=tabpanel] :is(button,input,select):visible')
+  const small = await tts.locator('[role=tab]:visible, .tts-mascot-check:visible, .tts-mascot-voices :is(select,button):visible, summary:visible, [role=tabpanel] :is(button,input,select):visible')
     .evaluateAll(nodes => nodes.filter(el => {
       const rect = el.getBoundingClientRect()
       return rect.width < 28 || rect.height < 28
     }).map(el => el.outerHTML.slice(0, 90)))
   expect(small).toEqual([])
+}
+
+async function checkMascotLayout(page: Page) {
+  const section = page.locator('#settings-mascot')
+  const row = await mascotRow(page, 'zundamon')
+  await expect(section.locator('[data-mascot-character] .character-name')).toHaveText(Object.values(characters))
+  await expect(section.locator('[id^=mascot-detail-][hidden]')).toHaveCount(8)
+  const toggle = row.locator('#mascot-toggle-zundamon')
+  await toggle.press('Space')
+  await expect(toggle).toBeFocused()
+  await expect(row.locator('#default-expression-zundamon')).toBeVisible()
+  const overflow = await section.locator('[data-mascot-character], .slot-detail:visible')
+    .evaluateAll(nodes => nodes.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.outerHTML.slice(0, 90)))
+  expect(overflow).toEqual([])
+  const small = await section.locator('.slot :is(button, select, label.check):visible').evaluateAll(nodes =>
+    nodes.filter(el => {
+      const rect = el.getBoundingClientRect()
+      return rect.width < 28 || rect.height < 28
+    }).map(el => el.outerHTML.slice(0, 90)))
+  expect(small).toEqual([])
+  await toggle.press('Enter')
+  await expect(row.locator('#default-expression-zundamon')).toBeHidden()
 }
 
 test('settings_tts_master_volume_uses_the_full_native_slider_track_at_100_percent', async ({ page }) => {
@@ -740,13 +803,20 @@ test('settings_tts_aligns_character_columns_at_1080px', async ({ browser }) => {
     if (!await appearance.isVisible()) await page.getByRole('button', { name: '外観', exact: true }).click()
     await appearance.selectOption(theme)
     await expect(page.locator('.app[data-theme="' + theme + '"]')).toBeVisible()
-    await settings(page).locator('.row-probe').first().click()
-    await checkLayout(page)
-    for (const selector of ['[id^=tts-assignment-]', '.row-voice', '.row-probe']) {
-      const xs = await settings(page).locator(selector).evaluateAll(nodes => nodes.map(el => [el.getBoundingClientRect().x, el.getBoundingClientRect().width].join()))
-      expect(xs.length).toBeGreaterThanOrEqual(3)
+    const tts = settings(page)
+    await expect(tts.locator('[id^=tts-detail-][hidden]')).toHaveCount(8)
+    for (const selector of ['.character-name', '.tts-assigned', '.tts-row-summary button']) {
+      const xs = await tts.locator(selector).evaluateAll(nodes => nodes.map(el => [el.getBoundingClientRect().x, el.getBoundingClientRect().width].join()))
+      expect(xs).toHaveLength(8)
       expect(new Set(xs).size).toBe(1)
     }
+    const row = await openTtsRow(page, 'zundamon')
+    await row.locator('.row-probe').click()
+    await expect(row.getByLabel('割当', { exact: false })).toBeVisible()
+    await expect(row.locator('.row-voice')).toBeVisible()
+    await expect(tts.locator('[id^=tts-detail-][hidden]')).toHaveCount(7)
+    await checkLayout(page)
+    await checkMascotLayout(page)
     await page.close()
   }
 })
@@ -754,6 +824,8 @@ test('settings_tts_aligns_character_columns_at_1080px', async ({ browser }) => {
 test('settings_tts_recovers_focus_after_tab_row_and_last_panel_removal', async ({ page }) => {
   await fixture(page, { backend: 'bouyomi', enabled: ['yukari'], assignments: { yukari: 'voicevox' } })
   await openSettings(page)
+  await openTtsRow(page, 'yukari')
+  const zundamon = await openTtsRow(page, 'zundamon')
   const row = assignment(page, 'yukari')
   const change = (control: Locator, value: string) => control.evaluate((element, value) => {
     const select = element as HTMLSelectElement
@@ -776,6 +848,24 @@ test('settings_tts_recovers_focus_after_tab_row_and_last_panel_removal', async (
   await change(row, '')
   await expect(settings(page).locator('[data-tts-engine]')).toHaveCount(0)
   await expect(row).toBeFocused()
+
+  const toggle = settings(page).locator('#tts-toggle-yukari')
+  await toggle.evaluate((element: HTMLButtonElement) => element.click())
+  await expect(toggle).toBeFocused()
+  await expect(row).toBeHidden()
+  await defaultBackend(page).selectOption('bouyomi')
+  await change(row, 'voicevox')
+  await expect(zundamon.locator('.row-voice')).toBeVisible()
+  await zundamon.locator('.row-voice').focus()
+  await change(row, '')
+  await expect(toggle).toBeFocused()
+
+  const yukari = await mascotRow(page, 'yukari')
+  await change(row, 'voicevox')
+  await expect(zundamon.locator('.row-voice')).toBeVisible()
+  await zundamon.locator('.row-voice').focus()
+  await yukari.getByRole('checkbox', { name: /有効にする/ }).evaluate((element: HTMLInputElement) => element.click())
+  await expect(zundamon.locator('#tts-toggle-zundamon')).toBeFocused()
 })
 
 test('settings_tts_reveals_invalid_advanced_fields_without_stealing_focus', async ({ page }) => {
@@ -832,7 +922,7 @@ test('settings_tts_preserves_malformed_cids_across_yukari_setup_handoffs', async
   await fixture(page, { backend: 'assistantSeika' })
   await openSettings(page)
   const seika = await openEngine(page, 'assistantSeika')
-  const openSetup = (await mascotRow(page, 'yukari')).getByRole('button', { name: 'セットアップ' })
+  const openSetup = (await openMascotSetup(page))
   const dialog = page.getByRole('dialog', { name: '結月ゆかりのセットアップ' })
   const globalCid = (panel: Locator) => panel.getByRole('spinbutton', { name: '全体 AssistantSeika CID' })
   const yukariCid = (panel: Locator) => panel.getByRole('spinbutton', { name: '結月ゆかり AssistantSeika CID' })
@@ -865,7 +955,7 @@ test('settings_tts_preserves_malformed_cids_across_yukari_setup_handoffs', async
 test('settings_tts_reveals_yukari_effects_inside_a_collapsed_mascot_section', async ({ page }) => {
   await fixture(page, { backend: 'assistantSeika' })
   await openSettings(page)
-  await (await mascotRow(page, 'yukari')).getByRole('button', { name: 'セットアップ' }).click()
+  await (await openMascotSetup(page)).click()
   const dialog = page.getByRole('dialog', { name: '結月ゆかりのセットアップ' })
   const summary = dialog.locator('summary').filter({ hasText: '合成時の効果' })
   const speed = dialog.getByLabel('速度', { exact: true })
@@ -918,7 +1008,7 @@ test('settings_tts_blocks_save_for_malformed_number_input_in_each_seika_effect',
 test('settings_tts_reveals_yukari_speed_hidden_by_search', async ({ page }) => {
   await fixture(page, { backend: 'assistantSeika' })
   await openSettings(page)
-  await (await mascotRow(page, 'yukari')).getByRole('button', { name: 'セットアップ' }).click()
+  await (await openMascotSetup(page)).click()
   const dialog = page.getByRole('dialog', { name: '結月ゆかりのセットアップ' })
   await dialog.locator('summary').filter({ hasText: '合成時の効果' }).click()
   const speed = dialog.getByLabel('速度', { exact: true })
@@ -963,9 +1053,9 @@ test('settings_tts_routes_pending_row_probe_to_matching_voicevox_endpoint', asyn
   await fixture(page, { backend: 'bouyomi', enabled: ['zundamon'], assignments: { zundamon: 'voicevox' } })
   await openSettings(page)
   const vox = await openEngine(page, 'voicevox')
-  const row = settings(page).locator('[data-tts-character=zundamon]')
+  const row = await openTtsRow(page, 'zundamon')
   await page.evaluate(() => { (window as any).__multiBackendTts.holdVox = true })
-  await row.getByRole('button').click()
+  await row.locator('.row-probe').click()
   await expect.poll(() => latestArgs(page, 'probe_tts_engine')).toMatchObject({
     engine: 'voicevox', url: 'http://127.0.0.1:50021',
   })
@@ -983,8 +1073,8 @@ test('settings_tts_keeps_pending_voicevox_row_probe_when_switching_to_aivis', as
   const tts = settings(page)
   const vox = await openEngine(page, 'voicevox')
   const engine = vox.getByLabel('エンジン種別')
-  const row = tts.locator('[data-tts-character=zundamon]')
-  const rowProbe = row.getByRole('button')
+  const row = await openTtsRow(page, 'zundamon')
+  const rowProbe = row.locator('.row-probe')
   const backendFeedback = tts.locator('.tts-probe-feedback')
 
   await engine.selectOption('voicevox')
