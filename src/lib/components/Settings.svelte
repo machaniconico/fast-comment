@@ -231,6 +231,9 @@
   }
 
   let mascotSettings = $state<MascotSettings>();
+  let mascotReloadVersion = $state(0);
+  const mascotSectionVisible = $derived(focus === 'all' && (!settingsCollapse.enabled ||
+    (settingsCollapse.query.trim() ? !!settingsCollapse.matches['settings-mascot'] : settingsCollapse.isOpen('settings-mascot'))));
   let pendingMascot = $state<{ character: MascotId; enabled: boolean } | null>(null);
   let mascotError = $state('');
   let saving: boolean = $state(false);
@@ -583,6 +586,7 @@
         if (baseRevision === revision && revision >= configSync.revision) {
           configSync.reloadRequired = false;
           draft.refresh();
+          mascotReloadVersion += 1;
         }
       } else if (newer) {
         // 部分読込では基準を進めない。基準より新しい保存があったので、全体の読み直しを求める。
@@ -1516,6 +1520,18 @@
   let selected = $state<Engine>();
   let previousDefault: AppConfig['tts']['backend'] | undefined;
   let initiator: HTMLSelectElement | undefined;
+  let expandedTts = $state<Partial<Record<MascotId, boolean>>>({});
+
+  function toggleTtsRow(id: MascotId) {
+    if (expandedTts[id] && document.getElementById('tts-detail-' + id)?.contains(document.activeElement)) {
+      document.getElementById('tts-toggle-' + id)?.focus();
+    }
+    expandedTts[id] = !expandedTts[id];
+  }
+
+  function visibleControl(element: HTMLElement | null | undefined): element is HTMLElement {
+    return !!element?.matches(':enabled') && element.getClientRects().length > 0;
+  }
   // Shared between the inline editor and setup while a CID holds the invalid NaN sentinel.
   let cidText = $state(['', '']);
 
@@ -1564,17 +1580,20 @@
       || (quick && focused.matches('.panel-probe'))
       || (!quick && focused.id === 'tts-voicevox-probe');
     if (!displaced) return;
+    const row = (source?.closest<HTMLElement>('[data-tts-character]') ??
+      focused.closest<HTMLElement>('[data-tts-character]'))?.dataset.ttsCharacter;
     void tick().then(() => {
       if (destroyed || (document.activeElement !== document.body && document.activeElement !== focused)) return;
       if (focused.isConnected && focused.getClientRects().length && focused.tabIndex >= 0) return;
       const fallback = document.querySelector<HTMLElement>(
         '#settings-tts [role=tab][aria-selected=true], #settings-tts [data-tts-engine]:not([hidden]) :is(input,select):enabled'
       );
-      (source?.isConnected && source.matches(':enabled') ? source : fallback ?? document.getElementById('tts-backend'))?.focus();
+      const rowToggle = row ? document.getElementById('tts-toggle-' + row) : null;
+      [source, rowToggle, fallback, document.getElementById('tts-backend')].find(visibleControl)?.focus();
     });
   });
 
-  const locations: Record<string, [Engine, string]> = {
+  const locations: Record<string, [Engine, string, MascotId?]> = {
     assistantSeikaCid: ['assistantSeika', 'seika-cid-0'],
     'mascot.characters.yukari.assistantSeikaCid': ['assistantSeika', 'seika-cid-1'],
     assistantSeikaUrl: ['assistantSeika', 'seika-url'],
@@ -1620,18 +1639,21 @@
 
   async function revealError() {
     if (!locationInfo) return;
-    const [engine, id] = locationInfo;
-    if (engine === 'assistantSeika' && yukariSetup) {
-      if (settingsCollapse.enabled && settingsCollapse.query.trim() && !settingsCollapse.matches['settings-mascot']) {
-        settingsCollapse.query = '';
-      }
-      settingsCollapse.open('settings-mascot');
+    const [engine, id, row] = locationInfo;
+    const inSetup = engine === 'assistantSeika' && yukariSetup;
+    const section = inSetup ? 'settings-mascot' : 'settings-tts';
+    if (settingsCollapse.enabled && settingsCollapse.query.trim() && !settingsCollapse.matches[section]) {
+      settingsCollapse.query = '';
     }
+    settingsCollapse.open(section);
+    if (inSetup) mascotSettings?.openRow('yukari');
+    if (row) expandedTts[row] = true;
     if (editable.includes(engine)) selected = engine;
     await tick();
     const input = document.getElementById(id);
-    const details = input?.closest('details');
-    if (details) details.open = true;
+    for (let parent = input?.parentElement; parent; parent = parent.parentElement) {
+      if (parent instanceof HTMLDetailsElement) parent.open = true;
+    }
     input?.focus();
   }
 
@@ -2067,6 +2089,9 @@
         {seikaSpeakers}
         {seikaSetup}
         {pendingMascot}
+        sectionVisible={mascotSectionVisible}
+        modelIds={config.live2d.modelIds}
+        reloadVersion={mascotReloadVersion}
         {toggleMascotEnabled}
         bind:config={config.mascot}
         backend={config.tts.backend} {voicevoxEngine}
@@ -2137,65 +2162,79 @@
             {@const { id, name } = mascot}
             {@const slot = config.mascot.characters[id]}
             {@const resolved = slotBackend(config.tts.backend, id, slot)}
+            {@const enabled = pendingMascot?.character === id ? pendingMascot.enabled : slot.enabled}
             <div data-tts-character={id}>
-              {#if mascot.id === 'yukari'}
-                <span class="character-name">{name}</span>
-              {:else}
-                <label class="tts-mascot-check">
-                  <input
-                    type="checkbox"
-                    class="chk"
-                    aria-label={mascot.name}
-                    checked={pendingMascot?.character === mascot.id ? pendingMascot.enabled : slot.enabled}
-                    onchange={(event) => toggleMascotEnabled(mascot.id, event.currentTarget.checked, true)}
-                    disabled={allFieldsLocked || !!pendingMascot}
-                  />
-                  {mascot.name}
-                </label>
-              {/if}
-              <label><span class="column-name">割当</span>
-                <select aria-label={name + 'の割当'} class="platform-select" id={'tts-assignment-' + id} value={slot.ttsBackend ?? ''}
-                  onchange={e => changeAssignment(id, e.currentTarget)}>
-                  <option value="">既定に従う（{names[slotBackend(config.tts.backend, id, {})]}）</option>
-                  {#each ['voicevox', 'bouyomi', 'assistantSeika', 'webSpeech'] as engine}
-                    <option value={engine}>{names[engine as Engine]}</option>
-                  {/each}
-                </select>
-                {#if !slot.enabled}<span class="hint">キャラ OFF 中</span>{/if}
-                {#if id === 'yukari' && resolved === 'voicevox'}
-                  <span class="hint">共通の話者を使います</span>
-                {:else if id !== 'yukari' && resolved === 'assistantSeika'}
-                  <span class="hint">共通の CID を使います</span>
+              <div class="tts-row-summary">
+                <span class="character-name" title={name}>{name}</span>
+                {#if id === 'yukari'}
+                  <span class="tts-static-state">{enabled ? 'ON' : 'OFF'}</span>
+                {:else}
+                  <label class="tts-mascot-check">
+                    <input type="checkbox" class="chk" aria-label={name}
+                      checked={enabled} aria-disabled={pendingMascot?.character === id}
+                      disabled={allFieldsLocked || (!!pendingMascot && pendingMascot.character !== id)}
+                      onchange={event => {
+                        if (pendingMascot) event.currentTarget.checked = enabled;
+                        else void toggleMascotEnabled(id, event.currentTarget.checked, true);
+                      }} />
+                    {enabled ? 'ON' : 'OFF'}
+                  </label>
                 {/if}
-              </label>
-              {#if mascot.id !== 'yukari' && showRowVoices}
-                {@const speakerId = slot.voicevoxSpeakerId ?? mascot.defaultSpeakerId}
-                {@const result = mascotProbeResults[mascot.id]}
-                {@const status = probingMascot === mascot.id ? '接続中…' : result?.speakerId === speakerId ? result.status : ''}
-                <label><span class="column-name">VOICEVOX 話者</span>
-                  <select class="platform-select row-voice" aria-label={`${mascot.name}のVOICEVOX話者`}
-                    bind:value={() => slot.voicevoxSpeakerId ?? null, (value) => {
-                      slot.voicevoxSpeakerId = value;
-                      delete backendMascotProbeResults[mascot.id];
-                      delete voicevoxMascotProbeResults[mascot.id];
-                    }}>
-                    <option value={null}>既定 (ID: {mascot.defaultSpeakerId})</option>
-                    {#if slot.voicevoxSpeakerId != null && !mascotSpeakers.some(sp => sp.id === speakerId)}
-                      <option value={speakerId}>設定済み (ID: {speakerId})</option>
+                <span class="tts-assigned">{names[resolved]}</span>
+                <button type="button" class="copy-btn" id={'tts-toggle-' + id} aria-label={name + 'の詳細'}
+                  aria-expanded={!!expandedTts[id]} aria-controls={'tts-detail-' + id}
+                  onclick={() => toggleTtsRow(id)}>詳細</button>
+              </div>
+              <div id={'tts-detail-' + id} hidden={!expandedTts[id]}>
+                <div class="tts-row-detail">
+                  <label><span>割当</span>
+                    <select aria-label={name + 'の割当'} class="platform-select" id={'tts-assignment-' + id} value={slot.ttsBackend ?? ''}
+                      onchange={e => changeAssignment(id, e.currentTarget)}>
+                      <option value="">既定に従う（{names[slotBackend(config.tts.backend, id, {})]}）</option>
+                      {#each ['voicevox', 'bouyomi', 'assistantSeika', 'webSpeech'] as engine}
+                        <option value={engine}>{names[engine as Engine]}</option>
+                      {/each}
+                    </select>
+                    {#if id === 'yukari' && resolved === 'voicevox'}
+                      <span class="hint">共通の話者を使います</span>
+                    {:else if id !== 'yukari' && resolved === 'assistantSeika'}
+                      <span class="hint">共通の CID を使います</span>
+                    {:else if id === 'yukari' && resolved === 'assistantSeika'}
+                      <span class="hint">{slot.assistantSeikaCid == null ? '共通の CID を使います' : `CID ${slot.assistantSeikaCid}`}</span>
                     {/if}
-                    {#each mascotSpeakers as sp (sp.id)}
-                      <option value={sp.id}>{speakerLabel(sp)}</option>
-                    {/each}
-                  </select>
-                </label>
-                <button type="button" class="copy-btn row-probe" aria-label={`${mascot.name}の${engines.has('assistantSeika') ? 'VOICEVOX 話者確認' : '接続確認'}`}
-                  onclick={() => runTtsProbe(false, { id: mascot.id, speakerId })} disabled={probing}>
-                  接続確認
-                </button>
-                <span class="tts-mascot-probe-status" role="status" aria-label={`${mascot.name}の接続結果`}
-                  class:tts-test-result--ok={status === '接続OK'}
-                  class:tts-test-result--error={status === '話者なし' || status === '未接続'}>{status}</span>
-              {/if}
+                  </label>
+                  {#if mascot.id !== 'yukari' && showRowVoices}
+                    {@const speakerId = slot.voicevoxSpeakerId ?? mascot.defaultSpeakerId}
+                    {@const result = mascotProbeResults[mascot.id]}
+                    {@const status = probingMascot === mascot.id ? '接続中…' : result?.speakerId === speakerId ? result.status : ''}
+                    <label><span>VOICEVOX 話者</span>
+                      <select class="platform-select row-voice" aria-label={`${mascot.name}のVOICEVOX話者`}
+                        bind:value={() => slot.voicevoxSpeakerId ?? null, (value) => {
+                          slot.voicevoxSpeakerId = value;
+                          delete backendMascotProbeResults[mascot.id];
+                          delete voicevoxMascotProbeResults[mascot.id];
+                        }}>
+                        <option value={null}>既定 (ID: {mascot.defaultSpeakerId})</option>
+                        {#if slot.voicevoxSpeakerId != null && !mascotSpeakers.some(sp => sp.id === speakerId)}
+                          <option value={speakerId}>設定済み (ID: {speakerId})</option>
+                        {/if}
+                        {#each mascotSpeakers as sp (sp.id)}
+                          <option value={sp.id}>{speakerLabel(sp)}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <div class="tts-row-probe">
+                      <button type="button" class="copy-btn row-probe" aria-label={`${mascot.name}の${engines.has('assistantSeika') ? 'VOICEVOX 話者確認' : '接続確認'}`}
+                        onclick={() => runTtsProbe(false, { id: mascot.id, speakerId })} disabled={probing}>
+                        接続確認
+                      </button>
+                      <span class="tts-mascot-probe-status" role="status" aria-label={`${mascot.name}の接続結果`}
+                        class:tts-test-result--ok={status === '接続OK'}
+                        class:tts-test-result--error={status === '話者なし' || status === '未接続'}>{status}</span>
+                    </div>
+                  {/if}
+                </div>
+              </div>
             </div>
           {/each}
           <p class="hint">既定が VOICEVOX 系または棒読みちゃんの場合、ゆかりの「既定に従う」は AssistantSeika になります。</p>
@@ -4608,39 +4647,45 @@
   .tts-setup select { width: 100%; text-overflow: ellipsis; }
   .tts-setup .tts-probe-feedback { margin: 0; }
   .tts-mascot-voices { margin: 0; }
-  [data-tts-character] {
+  [data-tts-character] + [data-tts-character] { border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+  .tts-row-summary {
     display: grid;
-    grid-template-columns: 8em repeat(2, minmax(0, 1fr)) 5.75em 5em;
-    gap: 6px;
-    padding-block: 4px;
-    align-items: start;
-  }
-  [data-tts-character] + [data-tts-character] { border-top: 1px solid color-mix(in srgb,currentColor 22%,transparent); }
-  [data-tts-character] > * { min-width: 0; }
-  [data-tts-character] label { display: grid; gap: 4px; grid-template-columns: minmax(0,1fr); }
-  [data-tts-character] .hint { margin: 0; }
-  .character-name, [data-tts-character] .tts-mascot-check, .tts-mascot-probe-status, .row-probe {
-    margin-top: 19px;
-    min-height: 28px;
-    display: flex;
+    grid-template-columns: minmax(0, 1fr) 47px 7.75em auto;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
+    padding: 3px;
   }
-  .character-name, .tts-mascot-check { font-weight: 600; }
+  .character-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+  .tts-mascot-check, .tts-static-state { display: flex; align-items: center; gap: 4px; min-height: 28px; }
+  .tts-static-state { padding-inline-start: 19px; }
   .tts-mascot-check { cursor: pointer; }
   .tts-mascot-check .chk { margin: 0; flex-shrink: 0; }
-  .tts-mascot-check:has(.chk:disabled) { cursor: not-allowed; }
-  .row-probe { justify-content: center; }
-  @media (min-width: 801px) {
-    [data-tts-character] + [data-tts-character] .column-name { display: none; }
-    [data-tts-character] + [data-tts-character] > * { margin-top: 0; }
-    .tts-mascot-voices:not(:has(.row-voice)) [data-tts-character] { grid-template-columns: 8em minmax(0, 1fr); }
+  .tts-mascot-check:has(.chk:is(:disabled,[aria-disabled="true"])) { cursor: default; opacity: 0.55; }
+  .tts-row-summary button[aria-expanded="true"] {
+    color: var(--settings-select-text);
+    background: color-mix(in srgb, var(--tts-summary-accent) 12%, var(--settings-select-bg));
   }
-  @media (max-width: 800px) {
-    [data-tts-character] { grid-template-columns: auto minmax(0,1fr); }
-    [data-tts-character] label:not(.tts-mascot-check) { grid-column: 1 / -1; }
-    [data-tts-character] > * { margin-top: 0; }
-    [data-tts-character] .tts-mascot-check { grid-column: 1 / -1; margin-top: 0; }
+  .tts-row-summary button[aria-expanded="true"]:hover {
+    background: color-mix(in srgb, var(--tts-summary-accent) 18%, var(--settings-select-bg));
+  }
+  .tts-row-summary button[aria-expanded="true"]:active {
+    background: color-mix(in srgb, var(--tts-summary-accent) 24%, var(--settings-select-bg));
+  }
+  .tts-row-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 4px 3px 8px;
+    min-width: 0;
+    align-items: end;
+  }
+  .tts-row-detail label { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
+  .tts-row-detail select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+  .tts-row-detail .hint { margin: 0; }
+  .tts-row-probe { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  @media (min-width: 620px) {
+    .tts-row-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+    .tts-row-probe { grid-column: 2; }
   }
   @media (max-width: 460px) {
     .tts-backend-controls, .engine .field-row {
