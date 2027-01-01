@@ -192,7 +192,7 @@ test('mascot Live2D requires consent and keeps the immediate selection on save',
   await section.getByRole('button', { name: '削除', exact: true }).click();
   await page.waitForFunction(() => window.mock.models.length === 0);
   assert.match(await page.evaluate(() => window.confirmText), /ずんだもん、四国めたん/);
-  assert.deepEqual((await saveSettings(page, 2)).live2d.modelIds, { zundamon: null, metan: null, tsumugi: null, yukari: null });
+  assert.deepEqual((await saveSettings(page, 2)).live2d.modelIds, { zundamon: null, metan: null, tsumugi: null, yukari: null, no7: null, zunko: null, mochiko: null, hau: null });
   assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [2, 5]);
 }, 'mascot'));
 
@@ -2937,3 +2937,15 @@ test('TTS settings full save unlocks and can retry after three missing receipt c
   assert.equal((await saved(page)).tts.options.masterVolume, 0.5);
   assert.equal(await writes(page), 1);
 }, 'app'));
+
+test('new mascots recognize VOICEVOX style IDs with different speaker names', async t => withSettings(t, async page => {
+  const section = page.locator('#settings-mascot');
+  await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+  for (const [name, id] of [['No.7', 29], ['東北ずん子', 107], ['もち子さん', 20], ['雨晴はう', 10]]) {
+    await page.evaluate(id => {
+      window.mock.voicevoxProbe = { speakers: [{ id, name: 'エンジン側の表記' }] };
+    }, id);
+    await section.getByRole('button', { name: name + ' セットアップ' }).click();
+    await section.getByText(`接続OK（${name}話者ID=${id}あり）`).waitFor();
+  }
+}, 'mascot'));

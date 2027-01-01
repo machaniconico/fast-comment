@@ -18,6 +18,10 @@ pub fn voicevox_profile_speaker_id(id: MascotId) -> Option<u32> {
         MascotId::Metan => Some(2),
         MascotId::Tsumugi => Some(8),
         MascotId::Yukari => None,
+        MascotId::No7 => Some(29),
+        MascotId::Zunko => Some(107),
+        MascotId::Mochiko => Some(20),
+        MascotId::Hau => Some(10),
     }
 }
 
@@ -27,6 +31,10 @@ pub fn window_label(id: MascotId) -> &'static str {
         MascotId::Metan => "mascot-metan",
         MascotId::Tsumugi => "mascot-tsumugi",
         MascotId::Yukari => "mascot-yukari",
+        MascotId::No7 => "mascot-no7",
+        MascotId::Zunko => "mascot-zunko",
+        MascotId::Mochiko => "mascot-mochiko",
+        MascotId::Hau => "mascot-hau",
     }
 }
 

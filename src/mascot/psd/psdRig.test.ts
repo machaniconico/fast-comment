@@ -4,7 +4,7 @@ import { writePsd, type Layer } from 'ag-psd'
 import { acceptFrame } from '../live2d/paramMapping.ts'
 import { decodePsd } from './decode.ts'
 import { inferPsdRig, advancePsdMouthStage, createPsdMouthStageTracker } from './rig.ts'
-import { detectSakamotoTsumugi, detectSakamotoZundamonV3 } from './rigPresets.ts'
+import { detectNo7, detectZunko, detectMochiko, detectHau, detectSakamotoTsumugi, detectSakamotoZundamonV3 } from './rigPresets.ts'
 import { computePsdMotion, createPsdAnimation } from './runtime.ts'
 
 const raster = (name: string, hidden = false): Layer => ({
@@ -363,3 +363,151 @@ test('Other PSD characters keep the default mouth timing', () => {
       advancePsdMouthStage(tracker, value, 30)), [2, 1, 1, 1, 0, 1, 0])
   }
 })
+
+const portraitCases = [
+  {
+    detect: detectNo7, brow: '眉', eye: '目', mouth: '口',
+    blink: '*瞬き5', half: '*口パク3', open: '*口パク1', body: '体/頭と胴体',
+    poses: [
+      ['neutral', '*通常', ['*瞬き1'], '*口パク5'],
+      ['happy', '*通常', ['*ニコッ'], '*にこっ'],
+      ['thinking', '*おや？', ['*上見てる'], '*ふむ'],
+      ['laugh', '*上げ眉', ['*＞＜'], '*にぱっ'],
+      ['surprised', '*上げ眉', ['*丸目'], '*ポカン'],
+      ['sad', '*困り', ['*涙目'], '*─'],
+      ['worried', '*困り', ['*しょんぼり'], '*ふにゃ'],
+      ['angry', '*怒り', ['*おこ'], '*ぷんぷん'],
+      ['shy', '*困り', ['*あっち見1'], '*にんまり'],
+    ],
+  },
+  {
+    detect: detectZunko, brow: '!眉', eye: '!目', mouth: '!口',
+    blink: '*閉じ目', half: '*お', open: '*あはー', body: '!体',
+    poses: [
+      ['neutral', '*普通眉', ['*基本'], '*ほほえみ'],
+      ['happy', '*上がり眉', ['*にっこり'], '*ほほえみ'],
+      ['thinking', '*普通眉', ['*上むき'], '*んむ'],
+      ['laugh', '*上がり眉', ['*><'], '*あは'],
+      ['surprised', '*上がり眉', ['*〇〇'], '*おおー'],
+      ['sad', '*困り眉', ['*目そらし'], '*ん'],
+      ['worried', '*困り眉', ['*目そらし'], '*えあー'],
+      ['angry', '*怒り眉', ['*ジト目'], '*んむ'],
+      ['shy', '*困り眉', ['*目そらし'], '*ほほえみ'],
+    ],
+  },
+  {
+    detect: detectMochiko, brow: '顔/眉毛', eye: '顔/目', mouth: '顔/口',
+    blink: '*閉じ', half: '*ほ', open: '*笑顔　わはー', body: '服装/ノーマル/*b5_武器_ポーズ',
+    poses: [
+      ['neutral', '*喜', ['*喜楽'], '*ニコ'],
+      ['happy', '*楽', ['*スマイル'], '*にんまり'],
+      ['thinking', '*喜', ['*あっち'], '*むむむ'],
+      ['laugh', '*楽', ['*＞＜'], '*笑顔　わはー'],
+      ['surprised', '*ツッコミ', ['*びっくり'], '*びっくり'],
+      ['sad', '*哀', ['*◯◯涙'], '*ぼー'],
+      ['worried', '*哀', ['*ぐるぐる'], '*あわわ'],
+      ['angry', '*怒', ['*喜楽'], '*ぐぬぬ'],
+      ['shy', '*哀', ['*あっち'], '*ニコ'],
+    ],
+  },
+  {
+    detect: detectHau, brow: '!眉', eye: '!目', mouth: '!口',
+    blink: '*閉じ', half: '*お', open: '*わあー', body: '*標準防護具/!基本',
+    poses: [
+      ['neutral', '*普通', ['*目セット/*基本白目', '*目セット/!黒目/*基本2'], '*ほほえみ'],
+      ['happy', '*普通', ['*にっこり'], '*えへ'],
+      ['thinking', '*普通', ['*目セット/*基本白目', '*目セット/!黒目/*目そらし1'], '*ん'],
+      ['laugh', '*普通', ['*><'], '*わあー'],
+      ['surprised', '*普通', ['*目セット/*見開き白目', '*目セット/!黒目/*カメラ目線1'], '*おわー'],
+      ['sad', '*こまり', ['*目セット/*基本白目', '*目セット/!黒目/*目そらし2'], '*む'],
+      ['worried', '*こまり', ['*目セット/*基本白目', '*目セット/!黒目/*ぐるぐる'], '*うへえー'],
+      ['angry', '*おこ', ['*目セット/*基本白目', '*目セット/!黒目/*カメラ目線1'], '*むくー'],
+      ['shy', '*こまり', ['*なごみ'], '*えへ'],
+    ],
+  },
+] as const
+
+for (const spec of portraitCases) {
+  test(spec.detect.name + ' selects exact face layers in all 54 frames', () => {
+    const { detect, brow, eye, mouth, blink, half, open, body, poses } = spec
+    // Build a tiny PSD with the original hierarchy and default visibility.
+    const children: Layer[] = []
+    const add = (path: string, visible = false) => {
+      let siblings = children
+      const names = path.split('/')
+      for (const name of names.slice(0, -1)) {
+        let parent = siblings.find(l => l.name === name)
+        if (!parent) {
+          parent = { name, children: [], hidden: name === '表情' || name === '*いつもの服' }
+          siblings.push(parent)
+        }
+        siblings = parent.children!
+      }
+      const name = names.at(-1)!
+      if (!siblings.some(l => l.name === name)) siblings.push(raster(name, !visible))
+    }
+    add(body, true)
+    if (detect === detectNo7) add('口/*口パク1', true)
+    if (detect === detectZunko) {
+      for (const path of ['!右腕/*基本', '!左腕/*基本', '!ほっぺ/*ほっぺ基本']) add(path, true)
+      for (const path of ['!ほっぺ/*赤面', '涙', '汗', '!目/*(ず・　・だ):flipx']) add(path)
+    }
+    if (detect === detectMochiko) {
+      for (const path of ['尻尾/*2', '武器/*カグツチ', '顔/表情/*邪悪']) add(path, true)
+      add('顔/表情/*赤面')
+      add('顔/表情/*涙')
+    }
+    if (detect === detectHau) {
+      for (const path of ['*標準防護具/!右腕/*清潔', '*標準防護具/!左腕/*清潔',
+        '*いつもの服/*基本', 'マスクとアイシールド', '!口/*えへ', '!眉/*おこ']) add(path, true)
+    }
+    for (const [expression, b, eyes, m] of poses) {
+      add(brow + '/' + b, expression === 'neutral' && detect !== detectHau)
+      for (const name of eyes) add(eye + '/' + name, expression === 'neutral')
+      add(mouth + '/' + m, expression === 'neutral' && detect !== detectNo7 && detect !== detectHau)
+    }
+    add(eye + '/' + blink)
+    add(mouth + '/' + half)
+    add(mouth + '/' + open)
+    const { layers, manifest, path } = fixture(children)
+    for (const other of portraitCases) assert.equal(other.detect(manifest), other.detect === detect)
+    for (const [expression, b, eyes, m] of poses) {
+      for (const [stage, name] of [m, half, open].entries()) {
+        for (const blinking of [true, false]) {
+          const key = expression + ':' + stage + ':' + blinking
+          const visible = layers(key)
+          const parts = (parent: string) => visible.filter(p => p.startsWith(parent + '/')).sort()
+          const keep = expression === 'happy' || expression === 'laugh' || eyes[0] === '*なごみ'
+          assert.deepEqual(parts(eye), (blinking && !keep ? [blink] : eyes).map(n => eye + '/' + n).sort(), key)
+          assert.deepEqual(parts(brow), [brow + '/' + b], key)
+          assert.deepEqual(parts(mouth), [mouth + '/' + name], key)
+          assert.ok(visible.includes(body))
+          if (detect === detectZunko) {
+            assert.deepEqual(parts('!ほっぺ'), [expression === 'shy' ? '!ほっぺ/*赤面' : '!ほっぺ/*ほっぺ基本'])
+            assert.equal(visible.includes('涙'), expression === 'sad')
+            assert.equal(visible.includes('汗'), expression === 'worried')
+          }
+          if (detect === detectMochiko) {
+            assert.ok(visible.includes('尻尾/*2') && visible.includes('武器/*カグツチ'))
+            assert.deepEqual(parts('顔/表情'), expression === 'sad' ? ['顔/表情/*涙'] : expression === 'shy' ? ['顔/表情/*赤面'] : [])
+          }
+          if (detect === detectHau) {
+            assert.equal(visible.includes('マスクとアイシールド'), false)
+            assert.deepEqual(parts('*いつもの服'), [])
+            assert.equal(parts('*標準防護具').length, 3)
+          }
+        }
+      }
+    }
+    const required = mouth + '/' + poses[0][3]
+    const broken = structuredClone(manifest)
+    broken.layers.find(l => path(l.id) === required)!.parentId = undefined
+    assert.equal(detect(broken), false)
+    const optional = eye + '/' + poses[1][2][0]
+    manifest.layers = manifest.layers.filter(l => path(l.id) !== optional)
+    assert.equal(detect(manifest), true)
+    const rig = inferPsdRig(manifest)
+    const selected = rig.selections.happy.map(l => manifest.layers.find(item => item.id === l)!.path.join('/'))
+    assert.deepEqual(selected.filter(p => p.startsWith(eye + '/')).sort(), poses[0][2].map(n => eye + '/' + n).sort())
+  })
+}

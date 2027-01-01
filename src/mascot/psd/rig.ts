@@ -31,7 +31,7 @@ export interface PsdRig {
   version: 1
   selections: PsdSelections
   mouth: { group: number | null; closed: number | null; half: number | null; open: number | null }
-  eyes: { group: number | null; closed: number | null; requireSelection?: boolean }
+  eyes: { group: number | null; closed: number | null; requireSelection?: boolean; closedShapes?: number[] }
 }
 
 export interface PsdFrame {
@@ -404,7 +404,7 @@ export const inferPsdRig = (manifest: PsdLayerManifest): PsdRig => {
     selections,
     mouth, eyes
   }
-  return applyPsdRigPreset({ ...manifest, layers }, generic)
+  return applyPsdRigPreset({ ...manifest, layers }, generic, manifest)
 }
 
 export const resolvePsdVisibleLayers = (
@@ -504,7 +504,7 @@ export const resolvePsdVisibleLayers = (
     let node: ManifestLayer | undefined = item
     const seen = new Set<number>()
     while (node !== undefined && node.id !== eyesGroup && !seen.has(node.id)) {
-      if (CLOSED_SHAPE_EYE.test(nameOf(node))) return true
+      if (rig.eyes.closedShapes?.includes(node.id) || CLOSED_SHAPE_EYE.test(nameOf(node))) return true
       seen.add(node.id)
       node = node.parentId === undefined ? undefined : byId.get(node.parentId)
     }

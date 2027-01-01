@@ -509,12 +509,12 @@ async fn tts_slot_backend_rejects_invalid_values_without_partial_commit() {
 }
 
 #[tokio::test]
-async fn tts_routes_default_and_four_mascots_to_assigned_backends() {
+async fn tts_routes_default_and_eight_mascots_to_assigned_backends() {
     let f = Fixture::new("voicevox", |cfg| {
         for (id, backend) in
             CHARACTERS
                 .into_iter()
-                .zip(["bouyomi", "voicevox", "assistantSeika", "webSpeech"])
+                .zip(["bouyomi", "voicevox", "assistantSeika", "webSpeech"].into_iter().cycle())
         {
             assign(cfg, id, true, backend);
         }
@@ -533,17 +533,18 @@ async fn tts_routes_default_and_four_mascots_to_assigned_backends() {
                     "{packets:?}"
                 );
             }
-            "metan" => {
-                vox_calls(&f.vox, 2, TEXT);
+            "no7" => talk(&f.bouyomi, 1, TEXT),
+            "metan" | "zunko" => {
+                vox_calls(&f.vox, if id == "metan" { 2 } else { 107 }, TEXT);
                 f.wav(&f.vox);
                 f.drain_wav().await;
             }
-            "tsumugi" => {
+            "tsumugi" | "mochiko" => {
                 seika_calls(&f.seika, 14, TEXT);
                 f.wav(&f.seika);
                 f.drain_wav().await;
             }
-            "yukari" => f.web(TEXT, "global-voice"),
+            "yukari" | "hau" => f.web(TEXT, "global-voice"),
             _ => unreachable!(),
         }
         f.quiet();
@@ -1494,7 +1495,7 @@ async fn tts_autolaunch_uses_saved_assignments_and_existing_engine_guards() {
 async fn tts_assignments_survive_portable_and_backup_roundtrip_with_local_settings() {
     let source = Fixture::new("voicevox", |cfg| {
         for (index, id) in CHARACTERS.into_iter().enumerate() {
-            assign(cfg, id, index != 2, ENGINES[index]);
+            assign(cfg, id, index != 2, ENGINES[index % ENGINES.len()]);
         }
         cfg["credentials"]["assistantSeikaPassword"] = json!("assistantSeika");
         cfg["tts"]["options"]["assistantSeikaUsername"] = json!("source-private-user");
@@ -1532,7 +1533,7 @@ async fn tts_assignments_survive_portable_and_backup_roundtrip_with_local_settin
             portable["mascot"]["characters"]["tsumugi"]["enabled"],
             false
         );
-        for (id, backend) in CHARACTERS.into_iter().zip(ENGINES) {
+        for (id, backend) in CHARACTERS.into_iter().zip(ENGINES.into_iter().cycle()) {
             assert_eq!(portable["mascot"]["characters"][id]["ttsBackend"], backend);
         }
         for key in ["assistantSeikaUrl", "assistantSeikaUsername", "bouyomiPath"] {
@@ -1592,7 +1593,7 @@ async fn tts_assignments_survive_portable_and_backup_roundtrip_with_local_settin
             "local-secret"
         );
         assert_eq!(options["assistantSeikaCid"], 0);
-        for (id, backend) in CHARACTERS.into_iter().zip(ENGINES) {
+        for (id, backend) in CHARACTERS.into_iter().zip(ENGINES.into_iter().cycle()) {
             assert_eq!(
                 result["config"]["mascot"]["characters"][id]["ttsBackend"],
                 backend
@@ -1640,6 +1641,79 @@ async fn tts_assignments_survive_portable_and_backup_roundtrip_with_local_settin
             assert!(legacy["config"]["mascot"]["characters"][id]
                 .get("ttsBackend")
                 .is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn added_mascots_use_each_backend_and_only_voicevox_uses_character_ids() {
+    let f = Fixture::new("webSpeech", |cfg| {
+        for &id in &CHARACTERS[4..] {
+            assign(cfg, id, true, "voicevox");
+        }
+    })
+    .await;
+    for (index, &id) in CHARACTERS[4..].iter().enumerate() {
+        f.say(index, DEFAULT_CHANNEL, TEXT).await;
+        assert_eq!(f.app.last_assignment().await.as_deref(), Some(id));
+        vox_calls(&f.vox, [29, 107, 20, 10][index], TEXT);
+        f.wav(&f.vox);
+        f.drain_wav().await;
+        f.quiet();
+    }
+    f.vox.fail_next(StatusCode::SERVICE_UNAVAILABLE);
+    f.say(3, DEFAULT_CHANNEL, TEXT).await;
+    assert_eq!(f.vox.take().len(), 1);
+    assert_eq!(f.app.last_assignment().await.as_deref(), Some("hau"));
+    f.web(TEXT, "global-voice");
+
+    for backend in [
+        "voicevox",
+        "aivisSpeech",
+        "assistantSeika",
+        "bouyomi",
+        "webSpeech",
+    ] {
+        save(&f.app, |cfg| {
+            let aivis = backend == "aivisSpeech";
+            cfg["tts"]["options"]["voicevoxEngine"] =
+                json!(if aivis { backend } else { "voicevox" });
+            cfg["tts"]["options"]["voicevoxSpeaker"] = json!(10101);
+            for &id in &CHARACTERS[4..] {
+                assign(cfg, id, true, if aivis { "voicevox" } else { backend });
+                cfg["mascot"]["characters"][id]["voicevoxSpeakerId"] = json!(0);
+            }
+        })
+        .await;
+        for (index, &id) in CHARACTERS[4..].iter().enumerate() {
+            f.say(index, DEFAULT_CHANNEL, TEXT).await;
+            assert_eq!(f.app.last_assignment().await.as_deref(), Some(id));
+            match backend {
+                "voicevox" | "aivisSpeech" => {
+                    vox_calls(&f.vox, if backend == "voicevox" { 0 } else { 10101 }, TEXT);
+                    f.wav(&f.vox);
+                    f.drain_wav().await;
+                }
+                "assistantSeika" => {
+                    seika_calls(&f.seika, 14, TEXT);
+                    f.wav(&f.seika);
+                    f.drain_wav().await;
+                    f.say(index, OVERRIDE_CHANNEL, TEXT).await;
+                    seika_calls(&f.seika, 12, TEXT);
+                    f.wav(&f.seika);
+                    f.drain_wav().await;
+                    f.listener(json!({"assistantSeikaCid":0})).await;
+                    f.say(index, OVERRIDE_CHANNEL, TEXT).await;
+                    seika_calls(&f.seika, 0, TEXT);
+                    f.wav(&f.seika);
+                    f.drain_wav().await;
+                    f.listener(Value::Null).await;
+                }
+                "bouyomi" => talk(&f.bouyomi, 1, TEXT),
+                "webSpeech" => f.web(TEXT, "global-voice"),
+                _ => unreachable!(),
+            }
+            f.quiet();
         }
     }
 }

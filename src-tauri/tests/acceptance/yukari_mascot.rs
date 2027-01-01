@@ -8,11 +8,15 @@ use std::{fs, time::Duration};
 const MODEL: &str = "b5e82452-27a2-4a0e-8c2a-0452831793aa";
 const OTHER: &str = "e965d07b-3775-45ee-ab47-78670d6e5f75";
 const CHANNEL: &str = "youtube:test-channel";
-const ORDER: [&str; 4] = [
+pub(super) const ORDER: [&str; 8] = [
     "mascot-zundamon",
     "mascot-metan",
     "mascot-tsumugi",
     "mascot-yukari",
+    "mascot-no7",
+    "mascot-zunko",
+    "mascot-mochiko",
+    "mascot-hau",
 ];
 
 fn default_row() -> Value {
@@ -49,8 +53,8 @@ async fn legacy_empty_config_keeps_previous_defaults() {
     let (_dir, app) = load(&json!({})).await;
     let state = get(&app).await;
     let cfg = &state["config"];
-    assert_eq!(cfg["mascot"]["characters"].as_object().unwrap().len(), 4);
-    assert_eq!(cfg["live2d"]["modelIds"].as_object().unwrap().len(), 4);
+    assert_eq!(cfg["mascot"]["characters"].as_object().unwrap().len(), CHARACTERS.len());
+    assert_eq!(cfg["live2d"]["modelIds"].as_object().unwrap().len(), CHARACTERS.len());
     for id in CHARACTERS {
         assert_eq!(cfg["mascot"]["characters"][id]["enabled"], false);
         assert_eq!(cfg["live2d"]["modelIds"].get(id), Some(&Value::Null));
@@ -101,11 +105,11 @@ async fn multi_mascot_config_keeps_three_slot_files_and_adds_default_yukari() {
             old["live2d"]["modelIds"][*id]
         );
     }
-    assert_eq!(cfg["mascot"]["characters"].as_object().unwrap().len(), 4);
+    assert_eq!(cfg["mascot"]["characters"].as_object().unwrap().len(), CHARACTERS.len());
     assert_eq!(cfg["mascot"]["characters"]["yukari"], default_row());
     assert_eq!(
         cfg["live2d"]["modelIds"],
-        json!({"zundamon":MODEL,"metan":OTHER,"tsumugi":null,"yukari":null})
+        json!({"zundamon":MODEL,"metan":OTHER,"tsumugi":null,"yukari":null,"no7":null,"zunko":null,"mochiko":null,"hau":null})
     );
     assert_eq!(cfg["tts"]["backend"], "voicevox");
     assert_eq!(cfg["tts"]["options"]["voicevoxSpeaker"], 17);
@@ -217,7 +221,8 @@ async fn multi_mascot_config_rejects_bad_yukari_shape_and_isolates_bad_uuid() {
     assert_eq!(
         saved["config"]["live2d"]["modelIds"],
         json!({
-            "zundamon":null,"metan":MODEL,"tsumugi":null,"yukari":null
+            "zundamon":null,"metan":MODEL,"tsumugi":null,"yukari":null,
+            "no7":null,"zunko":null,"mochiko":null,"hau":null
         })
     );
     let on_disk = json!({"mascot":{"characters":{
@@ -261,13 +266,14 @@ async fn multi_mascot_config_rejects_bad_yukari_shape_and_isolates_bad_uuid() {
 }
 
 #[tokio::test]
-async fn multi_mascot_draw_handles_zero_one_two_three_and_four_enabled() {
+async fn multi_mascot_draw_handles_zero_one_two_three_four_and_eight_enabled() {
     for (enabled, indices) in [
         (vec![], vec![0]),
         (vec!["yukari"], vec![0]),
         (vec!["zundamon", "tsumugi"], vec![0, 1]),
         (vec!["zundamon", "metan", "tsumugi"], vec![0, 1, 2]),
-        (CHARACTERS.to_vec(), vec![0, 1, 2, 3]),
+        (CHARACTERS[..4].to_vec(), vec![0, 1, 2, 3]),
+        (CHARACTERS.to_vec(), (0..CHARACTERS.len()).collect()),
     ] {
         let characters: serde_json::Map<_, _> = enabled
             .iter()
@@ -342,7 +348,7 @@ async fn multi_mascot_labels_and_guard_enforce_exact_window_scope() {
     );
     assert_eq!(
         main["voicevoxSpeakerIds"],
-        json!({"zundamon":3,"metan":2,"tsumugi":8})
+        json!({"zundamon":3,"metan":2,"tsumugi":8,"no7":29,"zunko":107,"mochiko":20,"hau":10})
     );
     let allowed = [
         "mascot_snapshot",
@@ -516,16 +522,17 @@ async fn multi_mascot_yukari_window_state_is_isolated() {
 }
 
 #[tokio::test]
-async fn multi_mascot_model_delete_clears_all_four_references_in_one_commit() {
+async fn multi_mascot_model_delete_clears_all_eight_references_in_one_commit() {
     let (_dir, app) = load(&json!({"live2d":{"modelIds":{
-        "zundamon":MODEL,"metan":MODEL,"tsumugi":MODEL,"yukari":MODEL
+        "zundamon":MODEL,"metan":MODEL,"tsumugi":MODEL,"yukari":MODEL,
+        "no7":MODEL,"zunko":MODEL,"mochiko":MODEL,"hau":MODEL
     }}}))
     .await;
     app.register_test_model(MODEL).await.unwrap();
     app.register_test_model(OTHER).await.unwrap();
     let before = get(&app).await["revision"].as_u64().unwrap();
     let deleted = ipc(&app, "live2d_delete_model", json!({"modelId":MODEL})).await;
-    let expected = json!({"zundamon":null,"metan":null,"tsumugi":null,"yukari":null});
+    let expected = json!({"zundamon":null,"metan":null,"tsumugi":null,"yukari":null,"no7":null,"zunko":null,"mochiko":null,"hau":null});
     assert_eq!(deleted["revision"], before + 1);
     assert_eq!(deleted["modelIds"], expected);
     assert_eq!(app.disk_config().await["live2d"]["modelIds"], expected);
@@ -712,15 +719,24 @@ async fn multi_mascot_yukari_sprite_search_keeps_existing_bounds() {
     let (_dir, app) = load(&json!({})).await;
     let downloads = tempfile::tempdir().unwrap();
     let root = downloads.path();
-    for path in [
+    let expected_paths = [
+        "NO.7.ZIP",
+        "ずん子/portrait.zip",
+        "MOCHIKO/portrait.psd",
+        "雨晴はう.PSD",
         "ゆかり.PSD",
         "yukari/portrait.psd",
-        "yukari/nested/deep.psd",
-        "unrelated/portrait.psd",
         "zundamon/ずんだもん.psd",
         "tsumugi/つむぎ.psd",
         "metan/めたん.psd",
-    ] {
+    ];
+    for path in expected_paths.into_iter().chain([
+        "no70.zip",
+        "haunted.psd",
+        "HAU.psd.bak",
+        "yukari/nested/deep.psd",
+        "unrelated/portrait.psd",
+    ]) {
         let file = root.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, b"8BPS\x00\x01").unwrap();
@@ -740,28 +756,171 @@ async fn multi_mascot_yukari_sprite_search_keeps_existing_bounds() {
             .collect::<Vec<_>>()
     };
     let found = paths(&status);
-    for expected in [
-        "ゆかり.PSD",
-        "yukari/portrait.psd",
-        "zundamon/ずんだもん.psd",
-        "tsumugi/つむぎ.psd",
-        "metan/めたん.psd",
-    ] {
+    for expected in expected_paths {
         assert!(
             found.iter().any(|path| path.ends_with(expected)),
             "missing {expected}: {found:?}"
         );
     }
     assert!(
-        found
-            .iter()
-            .all(|path| !["deep.psd", "linked.psd", "unrelated/portrait.psd"]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))),
+        found.iter().all(|path| ![
+            "deep.psd",
+            "linked.psd",
+            "unrelated/portrait.psd",
+            "no70.zip",
+            "haunted.psd",
+            "HAU.psd.bak"
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))),
         "{found:?}"
     );
-    for index in 0..10 {
+    for index in 0..40 {
         fs::write(root.join(format!("yukari-{index}.psd")), b"8BPS\x00\x01").unwrap();
     }
-    assert_eq!(paths(&ipc(&app, "live2d_status", json!({})).await).len(), 8);
+    let bounded = paths(&ipc(&app, "live2d_status", json!({})).await);
+    assert_eq!(bounded.len(), 32);
+    for expected in expected_paths
+        .into_iter()
+        .filter(|path| !path.contains("yukari") && !path.contains("ゆかり"))
+    {
+        assert!(
+            bounded.iter().any(|path| path.ends_with(expected)),
+            "{expected}: {bounded:?}"
+        );
+    }
+    assert!(bounded.iter().any(|path| path.contains("yukari-")));
+}
+
+#[tokio::test]
+async fn added_windows_isolate_instances_preview_and_playback_across_eight_rows() {
+    let vox = FakeHttp::start(pcm(&[0, i16::MAX, 0, 0])).await;
+    let mut input = config("voicevox", &vox.url, &vox.url, 1);
+    input["mascot"]["repeatMode"] = json!("avoidConsecutive");
+    let (_dir, app) = load(&input).await;
+    let before = get(&app).await;
+    let disk = app.disk_bytes().await;
+    for previous in CHARACTERS {
+        for (i, id) in CHARACTERS
+            .into_iter()
+            .filter(|id| *id != previous)
+            .enumerate()
+        {
+            assert_eq!(
+                app.draw_mascot(i, Some(previous)).await.as_deref(),
+                Some(id)
+            );
+        }
+    }
+    for (i, &label) in ORDER.iter().enumerate().skip(4) {
+        let id = CHARACTERS[i];
+        let old = app.window_instance(label).await.unwrap();
+        assert_eq!(app.close_window(label, &old).await["visible"], false);
+        let shown = ipc(
+            &app,
+            "mascot_set_visible",
+            json!({"character":id,"visible":true}),
+        )
+        .await;
+        assert_eq!(shown["visible"], true);
+        let current = app.window_instance(label).await.unwrap();
+        assert_ne!(current, old);
+        app.destroyed_window(label, &old).await;
+        assert_eq!(app.window_instance(label).await, Some(current));
+
+        let seq = (i * 2) as u64;
+        let patch = json!({
+            "baseRevision":before["revision"], "epoch":before["previewSync"]["epoch"], "seq":seq,
+            "patch":{"mascot":{"characters":{(id):{
+                "alwaysOnTop":false,"flipX":true,"showOnStartup":false,
+                "voicevoxSpeakerId":0,"ttsBackend":"webSpeech"
+            }}}}
+        });
+        ipc(&app, "preview_config", patch.clone()).await;
+        let effective = app.effective_config().await;
+        let row = &effective["mascot"]["characters"][id];
+        assert_eq!(row["showOnStartup"], false);
+        assert_eq!(row["voicevoxSpeakerId"], 0);
+        assert_eq!(row["ttsBackend"], "webSpeech");
+        let snap = ipc(&app, "mascot_snapshot", json!({})).await;
+        for j in 0..ORDER.len() {
+            assert_eq!(snap["windows"][j]["visible"], true);
+            assert_eq!(snap["windows"][j]["flipX"], j == i);
+            assert_eq!(snap["windows"][j]["alwaysOnTop"], j != i);
+        }
+        ipc(
+            &app,
+            "clear_config_preview",
+            json!({
+                "epoch":before["previewSync"]["epoch"],"seq":seq+1
+            }),
+        )
+        .await;
+        if let Ok(stale) = app.invoke("main", "preview_config", patch).await {
+            assert_eq!(stale["appliedPatch"], json!({}));
+        }
+        let restored = app
+            .invoke(label, "mascot_snapshot", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(restored["flipX"], false);
+        assert_eq!(restored["alwaysOnTop"], true);
+        assert_eq!(app.disk_bytes().await, disk);
+    }
+
+    // The previous speaker is removed from the draw after the first utterance.
+    for (i, &label) in ORDER.iter().enumerate().skip(4) {
+        app.draw_index(if i == 4 { i } else { i - 1 });
+        app.admit(comment(CHANNEL, "担当の窓だけ")).await;
+        app.settle().await;
+        let wav = audio(&app);
+        playback(&app, &wav, "playing", 20).await;
+        assert_playing_frame(&app.take_events("mascot-frame"), label, 1);
+        playback(&app, &wav, "ended", 80).await;
+        assert_closed_only(&app.take_events("mascot-frame"), label);
+        app.advance(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn added_rows_reject_invalid_shapes_and_scope_uuid_normalization() {
+    let (_dir, app) = load(&json!({})).await;
+    let state = get(&app).await;
+    for &id in &CHARACTERS[4..] {
+        for bad in [json!([]), json!({"assistantSeikaCid":0})] {
+            let mut candidate = state["config"].clone();
+            candidate["mascot"]["characters"][id] = bad;
+            let error = app
+                .invoke(
+                    "main",
+                    "update_config",
+                    json!({
+                        "baseRevision":state["revision"], "newConfig":candidate
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("mascot.characters.{id}")),
+                "{error}"
+            );
+            assert_eq!(app.disk_bytes().await, b"{}");
+        }
+    }
+    for &invalid in &CHARACTERS[4..] {
+        let saved = save(&app, |cfg| {
+            for id in CHARACTERS {
+                cfg["live2d"]["modelIds"][id] = json!(if id == invalid { "bad" } else { MODEL });
+            }
+        })
+        .await;
+        for id in CHARACTERS {
+            assert_eq!(
+                saved["config"]["live2d"]["modelIds"][id],
+                json!((id != invalid).then_some(MODEL))
+            );
+        }
+    }
 }

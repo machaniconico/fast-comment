@@ -76,7 +76,7 @@ fn assert_canonical(value: &Value) {
     let models = value["live2d"]["modelIds"].as_object().unwrap();
     assert_eq!(rows.len(), MascotId::ALL.len());
     assert_eq!(models.len(), MascotId::ALL.len());
-    for key in ["zundamon","metan","tsumugi","yukari"] {
+    for key in super::assistant_seika::CHARACTERS {
         let row = rows[key].as_object().unwrap();
         assert_eq!(row.len(), 4);
         for flag in ["enabled", "showOnStartup", "alwaysOnTop", "flipX"] {
@@ -85,6 +85,14 @@ fn assert_canonical(value: &Value) {
         assert!(models.contains_key(key), "{key}");
     }
     assert!(value["live2d"].get("modelId").is_none());
+}
+
+fn with_new_defaults(mut config: Value) -> Value {
+    for id in &super::assistant_seika::CHARACTERS[4..] {
+        config["mascot"]["characters"][*id] = slot(false, false, true);
+        config["live2d"]["modelIds"][*id] = Value::Null;
+    }
+    config
 }
 
 fn different_rows() -> Value {
@@ -249,7 +257,7 @@ fn multi_mascot_config_saves_only_canonical_fields_and_round_trips() {
         let stored: Value =
             serde_json::from_slice(&fs::read(dir.path().join("config.json")).unwrap()).unwrap();
         assert_canonical(&stored);
-        let mut expected = original.clone();
+        let mut expected = with_new_defaults(original.clone());
         expected["mascot"]["characters"]["zundamon"]["enabled"] = json!(zundamon);
         expected["mascot"]["characters"]["metan"]["enabled"] = json!(metan);
         expected["mascot"]["characters"]["metan"]["flipX"] = json!(zundamon);
@@ -285,10 +293,10 @@ fn multi_mascot_config_ignores_unknown_keys_and_isolates_bad_model_ids() {
         input["live2d"]["modelIds"]["metan"] = invalid;
         let result = json_config(&config(input));
         assert_canonical(&result);
-        assert_eq!(result["mascot"], different_rows()["mascot"]);
+        assert_eq!(result["mascot"], with_new_defaults(different_rows())["mascot"]);
         assert_eq!(
             result["live2d"]["modelIds"],
-            json!({"zundamon": MODEL_A, "metan": null, "tsumugi": MODEL_C, "yukari": null})
+            json!({"zundamon": MODEL_A, "metan": null, "tsumugi": MODEL_C, "yukari": null, "no7": null, "zunko": null, "mochiko": null, "hau": null})
         );
         assert_eq!(result["tts"]["options"]["voicevoxSpeaker"], 41);
         assert_eq!(result["tts"]["options"]["zundamonStyle"], true);
@@ -349,7 +357,7 @@ fn multi_mascot_config_rejects_null_maps_and_defines_legacy_character_requiremen
         for invalid in [Value::Null, json!("invalid"), json!(321), json!("")] {
             input["live2d"]["modelId"] = invalid;
             assert_eq!(json_config(&config(input.clone()))["live2d"]["modelIds"],
-                json!({"zundamon": null, "metan": null, "tsumugi": null, "yukari": null}));
+                json!({"zundamon": null, "metan": null, "tsumugi": null, "yukari": null, "no7": null, "zunko": null, "mochiko": null, "hau": null}));
         }
         input["live2d"] = json!({});
         assert_canonical(&json_config(&config(input)));
@@ -374,7 +382,7 @@ fn multi_mascot_config_ignores_invalid_legacy_fields_when_canonical_present() {
     assert_eq!(migrated["mascot"], canonical["mascot"]);
     assert_eq!(
         migrated["live2d"]["modelIds"],
-        json!({"zundamon": null, "metan": null, "tsumugi": MODEL_C, "yukari": null})
+        json!({"zundamon": null, "metan": null, "tsumugi": MODEL_C, "yukari": null, "no7": null, "zunko": null, "mochiko": null, "hau": null})
     );
 }
 
@@ -409,7 +417,7 @@ fn multi_mascot_config_serialization_is_a_fixed_point() {
 
 #[test]
 fn multi_mascot_labels_and_guard_enforce_exact_window_scope() {
-    let labels = ["mascot-zundamon", "mascot-metan", "mascot-tsumugi", "mascot-yukari"];
+    let labels = super::yukari_mascot::ORDER;
     let permissions = ["core:event:allow-listen", "core:event:allow-unlisten"];
     let allowed = ["mascot_snapshot", "mascot_window_action", "live2d_active_model"];
     let denied = [
@@ -536,7 +544,7 @@ fn multi_mascot_draw_handles_zero_one_two_and_three_enabled() {
         }
         assert_draws(&cfg);
     }
-    assert_eq!(MascotId::ALL.map(voicevox_profile_speaker_id), [Some(3), Some(2), Some(8), None]);
+    assert_eq!(MascotId::ALL.map(voicevox_profile_speaker_id), [Some(3), Some(2), Some(8), None, Some(29), Some(107), Some(20), Some(10)]);
 }
 
 #[test]

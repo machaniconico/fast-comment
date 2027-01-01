@@ -432,6 +432,7 @@ export function probeAssistantSeika(url: string, username: string, password?: st
 export interface TtsOptions {
   assistantSeikaPath?: string;
   voiceroid2Path?: string;
+  seikaCtlPath?: string;
   assistantSeikaUrl: string;
   assistantSeikaUsername: string;
   assistantSeikaEffects: Partial<Record<'speed' | 'volume' | 'pitch' | 'intonation', number | null>>;
@@ -517,7 +518,7 @@ export function takeStartupRestoreFailure(): Promise<RestoreFailureNotice | null
   return invoke<RestoreFailureNotice>('take_startup_restore_failure');
 }
 
-export type MascotId = 'zundamon' | 'metan' | 'tsumugi' | 'yukari';
+export type MascotId = typeof import('./ttsEngines').characters[number]['id'];
 
 import type { Engine } from './ttsEngines';
 

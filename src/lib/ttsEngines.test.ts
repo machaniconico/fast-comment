@@ -4,7 +4,7 @@ import { fromFormState, reapplyPendingForm, toFormState } from './channelOverrid
 import type { AppConfig } from './ipc'
 import { applyPatch, buildSettingsCandidate, diffSettings, hydrateForm, projectPreview } from './settingsForm.ts'
 
-const ids = ['zundamon', 'metan', 'tsumugi', 'yukari'] as const
+const ids = ['zundamon', 'metan', 'tsumugi', 'yukari', 'no7', 'zunko', 'mochiko', 'hau'] as const
 const engines = ['voicevox', 'bouyomi', 'assistantSeika', 'webSpeech'] as const
 
 test('tts_visible_engines_include_default_enabled_slots_and_yukari_inheritance', async () => {
@@ -138,4 +138,11 @@ test('channel_override_rebase_keeps_applicable_edits_by_engine', () => {
   assert.deepEqual(fromFormState(reordered, moved, latest), {
     ttsEnabled: false, ttsVoice: { voicevoxSpeaker: 19, assistantSeikaCid: 0, webSpeechVoice: 'new-base' },
   })
+})
+
+test('fixed mascot order and VOICEVOX defaults agree with the snapshot contract', async () => {
+  const { characters } = await import('./ttsEngines.ts')
+  assert.deepEqual(characters.map(c => c.id), ids)
+  assert.deepEqual(characters.map(c => c.id === 'yukari' ? null : c.defaultSpeakerId),
+    [3, 2, 8, null, 29, 107, 20, 10])
 })

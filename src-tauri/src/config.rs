@@ -882,6 +882,8 @@ pub struct TtsOptions {
     pub assistant_seika_path: String,
     #[serde(default)]
     pub voiceroid2_path: String,
+    #[serde(default)]
+    pub seika_ctl_path: String,
     #[serde(default = "crate::tts::seika::legacy_url")]
     pub assistant_seika_url: String,
     #[serde(default = "crate::tts::seika::default_user")]
@@ -1010,6 +1012,7 @@ impl Default for TtsOptions {
             bouyomi_voice: 0,
             assistant_seika_path: String::new(),
             voiceroid2_path: String::new(),
+            seika_ctl_path: String::new(),
             bouyomi_path: String::new(),
             bouyomi_launch_elevated: false,
             voicevox_url: default_voicevox_url(),
@@ -1200,6 +1203,7 @@ impl TtsOptions {
     pub fn normalize(&mut self) {
         self.assistant_seika_path = self.assistant_seika_path.trim().into();
         self.voiceroid2_path = self.voiceroid2_path.trim().into();
+        self.seika_ctl_path = self.seika_ctl_path.trim().into();
         self.master_volume = self.master_volume.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         let p = &mut self.voicevox_params;
         clamp_opt(&mut p.speed_scale, 0.5, 2.0);
@@ -1586,10 +1590,30 @@ pub enum MascotId {
     Metan,
     Tsumugi,
     Yukari,
+    No7,
+    Zunko,
+    Mochiko,
+    Hau,
 }
 
 impl MascotId {
-    pub const ALL: [Self; 4] = [Self::Zundamon, Self::Metan, Self::Tsumugi, Self::Yukari];
+    pub const ALL: [Self; 8] = [
+        Self::Zundamon, Self::Metan, Self::Tsumugi, Self::Yukari,
+        Self::No7, Self::Zunko, Self::Mochiko, Self::Hau,
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Zundamon => "zundamon",
+            Self::Metan => "metan",
+            Self::Tsumugi => "tsumugi",
+            Self::Yukari => "yukari",
+            Self::No7 => "no7",
+            Self::Zunko => "zunko",
+            Self::Mochiko => "mochiko",
+            Self::Hau => "hau",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1687,6 +1711,10 @@ pub struct MascotCharacters {
     pub metan: MascotSlotConfig,
     pub tsumugi: MascotSlotConfig,
     pub yukari: MascotSlotConfig,
+    pub no7: MascotSlotConfig,
+    pub zunko: MascotSlotConfig,
+    pub mochiko: MascotSlotConfig,
+    pub hau: MascotSlotConfig,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1706,6 +1734,14 @@ pub struct MascotModelIds {
     pub tsumugi: Option<String>,
     #[serde(deserialize_with = "deserialize_live2d_model_id")]
     pub yukari: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub no7: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub zunko: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub mochiko: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub hau: Option<String>,
 }
 
 macro_rules! mascot_index {
@@ -1718,6 +1754,10 @@ macro_rules! mascot_index {
                     MascotId::Metan => &self.metan,
                     MascotId::Tsumugi => &self.tsumugi,
                     MascotId::Yukari => &self.yukari,
+                    MascotId::No7 => &self.no7,
+                    MascotId::Zunko => &self.zunko,
+                    MascotId::Mochiko => &self.mochiko,
+                    MascotId::Hau => &self.hau,
                 }
             }
         }
@@ -1728,6 +1768,10 @@ macro_rules! mascot_index {
                     MascotId::Metan => &mut self.metan,
                     MascotId::Tsumugi => &mut self.tsumugi,
                     MascotId::Yukari => &mut self.yukari,
+                    MascotId::No7 => &mut self.no7,
+                    MascotId::Zunko => &mut self.zunko,
+                    MascotId::Mochiko => &mut self.mochiko,
+                    MascotId::Hau => &mut self.hau,
                 }
             }
         }
@@ -1834,7 +1878,7 @@ impl AppConfig {
             }
         }
         let mascot = &value["mascot"];
-        for key in ["zundamon", "metan", "tsumugi", "yukari"] {
+        for key in MascotId::ALL.map(MascotId::key) {
             if mascot["characters"]
                 .get(key)
                 .is_some_and(|v| !v.is_object())
@@ -2739,6 +2783,7 @@ mod tests {
                     bouyomi_voice: 2,
                     assistant_seika_path: String::new(),
                     voiceroid2_path: String::new(),
+                    seika_ctl_path: String::new(),
                     bouyomi_path: r"C:\BouyomiChan\BouyomiChan.exe".to_string(),
                     bouyomi_launch_elevated: false,
                     voicevox_url: "http://127.0.0.1:50022".to_string(),
@@ -3290,7 +3335,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
             assert!(MascotId::ALL.iter().all(|&id| !config.mascot.characters[id].flip_x));
         }
-        for key in ["zundamon", "metan", "tsumugi"] {
+        for key in MascotId::ALL.map(MascotId::key) {
             for bad in [serde_json::json!("true"), serde_json::Value::Null] {
                 let error = AppConfig::from_config_update(serde_json::json!({
                     "mascot": {"characters": {(key): {"flipX": bad}}}
@@ -3361,6 +3406,24 @@ mod tests {
         let saved = serde_json::to_value(&config).unwrap();
         assert_eq!(saved["mascot"]["expressionsEnabled"], false);
         assert_eq!(AppConfig::from_config_update(saved).unwrap(), config);
+    }
+
+    #[test]
+    fn mascot_keys_match_serde_and_indexing() {
+        let mut cfg = AppConfig::default();
+        for (index, id) in MascotId::ALL.into_iter().enumerate() {
+            assert_eq!(serde_json::to_value(id).unwrap(), id.key());
+            cfg.mascot.characters[id].enabled = true;
+            cfg.live2d.model_ids[id] = Some(uuid::Uuid::from_u128(index as u128).to_string());
+        }
+        let saved = serde_json::to_value(&cfg).unwrap();
+        for id in MascotId::ALL {
+            let row = &saved["mascot"]["characters"][id.key()];
+            assert_eq!(row["enabled"], true);
+            assert!(row.get("ttsBackend").is_none() && row.get("voicevoxSpeakerId").is_none());
+            assert_eq!(saved["live2d"]["modelIds"][id.key()], cfg.live2d.model_ids[id].as_deref().unwrap());
+        }
+        assert_eq!(serde_json::from_value::<AppConfig>(saved).unwrap(), cfg);
     }
 
     #[test]
@@ -3937,10 +4000,13 @@ mod tests {
         assert!(o.assistant_seika_path.is_empty() && o.voiceroid2_path.is_empty());
         o.assistant_seika_path = r"  C:\音 声\local.exe  ".into();
         o.voiceroid2_path = "  ".into();
+        assert!(o.seika_ctl_path.is_empty());
+        o.seika_ctl_path = "  音 声.EXE  ".into();
         o.normalize();
         let json = serde_json::to_value(&o).unwrap();
         assert_eq!(json["assistantSeikaPath"], r"C:\音 声\local.exe");
         assert_eq!(json["voiceroid2Path"], "");
+        assert_eq!(json["seikaCtlPath"], "音 声.EXE");
         assert_eq!(serde_json::from_value::<TtsOptions>(json).unwrap(), o);
         assert!(!format!("{o:?}").contains("local.exe"));
     }
@@ -4471,7 +4537,7 @@ impl AppConfig {
             }
             Ok(())
         };
-        for id in ["zundamon", "metan", "tsumugi", "yukari"] {
+        for id in MascotId::ALL.map(MascotId::key) {
             if let Some(row) = data
                 .pointer_mut(&format!("/mascot/characters/{id}"))
                 .and_then(Value::as_object_mut)

@@ -41,10 +41,12 @@ const LOCAL_CONFIG_FIELDS: &[&[&str]] = &[
     &["tts", "options", "assistantSeikaUsername"],
     SEIKA_PATH,
     VOICEROID_PATH,
+    SEIKA_CTL_PATH,
     BOUYOMI_PATH,
     &["tts", "options", "bouyomiLaunchElevated"],
 ];
 const SEIKA_PATH: &[&str] = &["tts", "options", "assistantSeikaPath"];
+const SEIKA_CTL_PATH: &[&str] = &["tts", "options", "seikaCtlPath"];
 const VOICEROID_PATH: &[&str] = &["tts", "options", "voiceroid2Path"];
 /// 棒読みちゃんの起動パス。Windows のユーザー名を含みうるので、設定の書き出しには入れない。
 const BOUYOMI_PATH: &[&str] = &["tts", "options", "bouyomiPath"];
@@ -736,7 +738,8 @@ fn fixed_config_value(path: &[&str], value: &str) -> bool {
             "assistantSeika" | "bouyomi" | "voicevox" | "webSpeech" | "none"
         ),
         ["tts", "options", "voicevoxEngine"] => matches!(value, "voicevox" | "aivisSpeech"),
-        ["mascot", "characters", "zundamon" | "metan" | "tsumugi" | "yukari", "ttsBackend"] =>
+        ["mascot", "characters", id, "ttsBackend"]
+            if crate::config::MascotId::ALL.iter().any(|slot| slot.key() == *id) =>
             matches!(value, "assistantSeika" | "bouyomi" | "voicevox" | "webSpeech"),
         ["mascot", "repeatMode"] => matches!(value, "random" | "avoidConsecutive"),
         ["mascot", "reactionMode"] => matches!(value, "allVisible" | "speakerOnly"),
@@ -798,7 +801,7 @@ fn scrub_seika<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str]) 
 
 /// zip と設定の書き出しで共通の伏せ方。`credentials` の扱いだけ呼び出し側で分かれる。
 fn redact_overrides(config: &mut serde_json::Map<String, Value>) {
-    for path in [BOUYOMI_PATH, SEIKA_PATH, VOICEROID_PATH] {
+    for path in [BOUYOMI_PATH, SEIKA_PATH, VOICEROID_PATH, SEIKA_CTL_PATH] {
         set_config_field(config, path, None);
     }
     // JSON の整数値はエクスポートと zip の両方で同じ表現にする。
@@ -878,6 +881,7 @@ pub(crate) fn parse_import(mut value: Value) -> std::result::Result<AppConfig, S
     }
     if let Some(obj)=value.as_object_mut(){
         obj.remove("credentials");
+        set_config_field(obj, SEIKA_CTL_PATH, None);
         for field in ["assistantSeikaUrl", "assistantSeikaUsername"] {
             set_config_field(obj, &["tts", "options", field], None);
         }
@@ -1758,6 +1762,7 @@ mod tests {
             ("sounds.json", r#"{"sounds":false}"#),
             ("sounds/sounds.json", r#"{"sounds":false}"#),
             ("config.json", r#"{"channels":false}"#),
+            ("config.json", r#"{"tts":{"options":{"seikaCtlPath":42}}}"#),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -1803,7 +1808,7 @@ mod tests {
     #[test]
     fn seika_password_collision_preserves_fixed_values_in_export_and_backup() {
         for password in ["bouyomi", "random", "x", "speakerOnly", "aivisSpeech"] {
-            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            let mut cfg: AppConfig = serde_json::from_value(serde_json::json!({
                 "credentials": {"assistantSeikaPassword": password},
                 "channels": [{"platform": "x", "identifier": "broadcast"}],
                 "tts": {"backend": "bouyomi", "options": {
@@ -1813,6 +1818,9 @@ mod tests {
                 "youtubeOverrides": {"paths": {"backend": format!("prefix-{password}-suffix")}}
             }))
             .unwrap();
+            for id in crate::config::MascotId::ALL {
+                cfg.mascot.characters[id].tts_backend = Some(crate::config::TtsBackendKind::Bouyomi);
+            }
             let imported = parse_import(export_config(&cfg).unwrap()).unwrap();
             let dir = tempfile::tempdir().unwrap();
             let json = serde_json::to_string(&cfg).unwrap();
@@ -1824,6 +1832,7 @@ mod tests {
             for portable in [imported, backed_up] {
                 assert_eq!(portable.tts.backend, crate::config::TtsBackendKind::Bouyomi);
                 assert_eq!(portable.channels[0].platform, cfg.channels[0].platform);
+                assert_eq!(portable.mascot.characters, cfg.mascot.characters);
                 assert_eq!(portable.mascot.repeat_mode, cfg.mascot.repeat_mode);
                 assert_eq!(portable.mascot.reaction_mode, cfg.mascot.reaction_mode);
                 assert_eq!(
@@ -1938,21 +1947,39 @@ mod tests {
     fn local_speech_paths_ignore_incoming_values() {
         let dir = tempfile::tempdir().unwrap();
         let incoming =
-            r#"{"tts":{"options":{"assistantSeikaPath":"x.exe","voiceroid2Path":"y.exe"}}}"#;
+            r#"{"tts":{"options":{"assistantSeikaPath":"x.exe","voiceroid2Path":"y.exe","seikaCtlPath":"foreign.exe"}}}"#;
         let file = serde_json::from_str(incoming).unwrap();
         write(dir.path(), "config.json", incoming);
         let zip = snapshot(dir.path(), 1).unwrap();
         let exported: Value = serde_json::from_slice(&zip.files["config.json"]).unwrap();
-        for key in ["assistantSeikaPath", "voiceroid2Path"] {
+        assert!(!exported.to_string().contains("foreign.exe"));
+        assert!(!export_config(&file).unwrap().to_string().contains("foreign.exe"));
+        for key in ["assistantSeikaPath", "voiceroid2Path", "seikaCtlPath"] {
             assert!(exported["tts"]["options"].get(key).is_none());
         }
         for local in [
             "{}",
-            r#"{"tts":{"options":{"assistantSeikaPath":"","voiceroid2Path":""}}}"#,
-            r#"{"tts":{"options":{"assistantSeikaPath":"a.exe","voiceroid2Path":"b.exe"}}}"#,
+            r#"{"tts":{"options":{"assistantSeikaPath":"","voiceroid2Path":"","seikaCtlPath":""}}}"#,
+            r#"{"tts":{"options":{"assistantSeikaPath":"a.exe","voiceroid2Path":"b.exe","seikaCtlPath":"local.exe"}}}"#,
         ] {
             write(dir.path(), "config.json", local);
             let current: AppConfig = serde_json::from_str(local).unwrap();
+            let malformed = serde_json::json!({"tts":{"options":{"seikaCtlPath":42}}});
+            let parsed = parse_import(malformed).unwrap();
+            assert_eq!(
+                merge_import(&parsed, &current).unwrap().tts.options.seika_ctl_path,
+                current.tts.options.seika_ctl_path
+            );
+            for input in ["{}", r#"{"tts":{"options":{"seikaCtlPath":""}}}"#] {
+                let parsed = parse_import(serde_json::from_str(input).unwrap()).unwrap();
+                let restored = prepare_config(dir.path(), Some(input.as_bytes())).unwrap().unwrap();
+                for result in [
+                    merge_import(&parsed, &current).unwrap(),
+                    serde_json::from_slice::<AppConfig>(&restored).unwrap(),
+                ] {
+                    assert_eq!(result.tts.options.seika_ctl_path, current.tts.options.seika_ctl_path);
+                }
+            }
             let bytes = prepare_config(dir.path(), Some(incoming.as_bytes()))
                 .unwrap()
                 .unwrap();
@@ -1963,6 +1990,9 @@ mod tests {
                 assert_eq!(
                     result.tts.options.assistant_seika_path,
                     current.tts.options.assistant_seika_path
+                );
+                assert_eq!(
+                    result.tts.options.seika_ctl_path, current.tts.options.seika_ctl_path
                 );
                 assert_eq!(
                     result.tts.options.voiceroid2_path,
@@ -2534,6 +2564,7 @@ mod tests {
         config.tts.options.voicevox_url =
             format!("http://syn-{tag}-user:syn-{tag}-pass@127.0.0.1:50021/{tag}");
         config.tts.options.assistant_seika_path = format!("syn-{tag}-user/seika.exe");
+        config.tts.options.seika_ctl_path = format!("syn-{tag}-user/ctl.exe");
         config.tts.options.voiceroid2_path = format!("syn-{tag}-user/voice.exe");
         config.tts.options.bouyomi_path = format!("C:\\Users\\syn-{tag}-user\\BouyomiChan.exe");
         config
@@ -2562,6 +2593,7 @@ mod tests {
         file.tts.options.assistant_seika_url = current.tts.options.assistant_seika_url.clone();
         file.tts.options.assistant_seika_username = current.tts.options.assistant_seika_username.clone();
         file.tts.options.assistant_seika_path = current.tts.options.assistant_seika_path.clone();
+        file.tts.options.seika_ctl_path = current.tts.options.seika_ctl_path.clone();
         file.tts.options.voiceroid2_path = current.tts.options.voiceroid2_path.clone();
         file.tts.options.bouyomi_path = current.tts.options.bouyomi_path.clone();
         file.tts.options.bouyomi_launch_elevated = current.tts.options.bouyomi_launch_elevated;
@@ -2613,7 +2645,7 @@ mod tests {
         // 資格情報ではない設定はそのまま書き出す。
         assert_eq!(exported["obs"]["port"], 11190);
         // 起動パスは Windows のユーザー名を含みうるので書き出さない。取り込みは今の値を残す。
-        for key in ["bouyomiPath", "assistantSeikaPath", "voiceroid2Path"] {
+        for key in ["bouyomiPath", "assistantSeikaPath", "voiceroid2Path", "seikaCtlPath"] {
             assert!(exported["tts"]["options"].get(key).is_none());
         }
         assert_eq!(exported["tts"]["options"]["bouyomiHost"], "127.0.0.1");

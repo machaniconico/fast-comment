@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "mascot",
   "description": "Allows the mascot window to subscribe to state updates",
-  "windows": ["mascot-zundamon", "mascot-metan", "mascot-tsumugi", "mascot-yukari"],
+  "windows": ["mascot-zundamon", "mascot-metan", "mascot-tsumugi", "mascot-yukari", "mascot-no7", "mascot-zunko", "mascot-mochiko", "mascot-hau"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

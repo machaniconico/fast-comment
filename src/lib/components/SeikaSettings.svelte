@@ -108,8 +108,12 @@
       <input id={id + '-voice'} type="text" autocorrect="off" spellcheck="false"
         aria-describedby={id + '-paths'} bind:value={options.voiceroid2Path} />
     </label>
+    <label for={id + '-ctl'}>SeikaCtl.exe のパス
+      <input id={id + '-ctl'} type="text" autocorrect="off" spellcheck="false"
+        aria-describedby={id + '-paths'} bind:value={options.seikaCtlPath} />
+    </label>
   </div>
-  <p id={id + '-paths'}>実行ファイルのフルパスを指定します。空欄のアプリは手動で起動してください。設定は保存後に適用されます。</p>
+  <p id={id + '-paths'}>実行ファイルのフルパスを指定します。空欄のアプリは手動で起動してください。SeikaCtl.exe が空欄の場合は、指定した AssistantSeika.exe と同じフォルダーから自動検出します。設定は保存後に適用されます。</p>
   <div class="fields">
     {#each [options, row] as target, index}
       <label>{index ? '結月ゆかり' : '全体'} AssistantSeika CID

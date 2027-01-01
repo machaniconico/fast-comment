@@ -16,7 +16,9 @@ use std::{
 use tempfile::TempDir;
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::Semaphore, task::JoinHandle};
 
-pub(super) const CHARACTERS: [&str; 4] = ["zundamon", "metan", "tsumugi", "yukari"];
+pub(super) const CHARACTERS: [&str; 8] = [
+    "zundamon", "metan", "tsumugi", "yukari", "no7", "zunko", "mochiko", "hau",
+];
 const SECRET: &str = " Seika-test:only ";
 const USER: &str = "SeikaServerUser";
 const TEXT: &str = "受け入れテストの本文";
@@ -369,7 +371,11 @@ pub(super) fn config(
             "zundamon": {"enabled": true, "showOnStartup": true},
             "metan": {"enabled": true, "showOnStartup": true},
             "tsumugi": {"enabled": true, "showOnStartup": true},
-            "yukari": {"enabled": true, "showOnStartup": true, "assistantSeikaCid": 13}
+            "yukari": {"enabled": true, "showOnStartup": true, "assistantSeikaCid": 13},
+            "no7": {"enabled": true, "showOnStartup": true},
+            "zunko": {"enabled": true, "showOnStartup": true},
+            "mochiko": {"enabled": true, "showOnStartup": true},
+            "hau": {"enabled": true, "showOnStartup": true}
         }},
         "channels": [
             {"platform":"youtube","channelId":"test-channel","url":"https://www.youtube.com/watch?v=test-channel",
@@ -1667,7 +1673,7 @@ async fn seika_webspeech_and_none_never_contact_seika() {
     for backend in ["webSpeech", "none"] {
         for only_yukari in [false, true] {
             let f = Fixture::with(backend, |cfg| {
-                for character in &CHARACTERS[..3] {
+                for character in CHARACTERS.iter().filter(|&&id| id != "yukari") {
                     cfg["mascot"]["characters"][*character]["enabled"] = json!(!only_yukari);
                 }
             })
@@ -1723,7 +1729,7 @@ async fn seika_voice_resolution_uses_listener_channel_yukari_then_global() {
         let _ = audio(&f.app);
         f.drain_wav().await;
         if backend == "assistantSeika" {
-            for id in &CHARACTERS[..3] {
+            for id in CHARACTERS.iter().filter(|&&id| id != "yukari") {
                 f.say(id, "other-character").await;
                 assert_post(f.seika.take(), 14, "other-character", effects.clone());
                 assert_eq!(f.app.last_assignment().await.as_deref(), Some(*id));
@@ -2081,12 +2087,15 @@ async fn seika_response_deadlines_caps_and_invalid_wav_fall_back() {
 async fn seika_notice_throttle_is_independent_and_preserves_assignments() {
     let f = Fixture::with("assistantSeika", |cfg| {
         cfg["mascot"]["repeatMode"] = json!("avoidConsecutive");
-        cfg["mascot"]["characters"]["tsumugi"]["enabled"] = json!(false);
+        for id in ["tsumugi", "no7", "zunko", "mochiko", "hau"] {
+            cfg["mascot"]["characters"][id]["enabled"] = json!(false);
+        }
     })
     .await;
-    let disconnected = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Keep the port bound without listening so other fixtures cannot claim it.
+    let disconnected = tokio::net::TcpSocket::new_v4().unwrap();
+    disconnected.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let closed_port = disconnected.local_addr().unwrap().port();
-    drop(disconnected);
     let alternate = FakeHttp::start(f.wav.clone()).await;
     for (time, backend, character) in [
         (0, "assistantSeika", "yukari"),
@@ -2356,7 +2365,7 @@ async fn seika_bouyomi_hybrid_failure_falls_back_to_web_speech_not_bouyomi() {
 #[tokio::test]
 async fn seika_bouyomi_hybrid_test_and_pause_use_bouyomi_paths() {
     let f = Fixture::with("bouyomi", |cfg| {
-        for id in &CHARACTERS[..3] {
+        for id in CHARACTERS.iter().filter(|&&id| id != "yukari") {
             cfg["mascot"]["characters"][*id]["enabled"] = json!(false);
         }
     })

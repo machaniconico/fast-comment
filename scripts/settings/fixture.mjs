@@ -12,14 +12,14 @@ import { theme } from '../../src/lib/theme.svelte';
 import { store } from '../../src/lib/stores.svelte';
 import { draft } from '../../src/lib/settingsDraft.svelte';
 
-const characters = ['zundamon', 'metan', 'tsumugi', 'yukari'];
+const characters = ['zundamon', 'metan', 'tsumugi', 'yukari', 'no7', 'zunko', 'mochiko', 'hau'];
 const initial = applyPatch({
   channels: [],
   mascot: {
     characters: Object.fromEntries(characters.map(id => [id, { enabled: false, showOnStartup: false, alwaysOnTop: true, flipX: false }])),
     repeatMode: 'random', reactionMode: 'allVisible', expressionsEnabled: true,
   },
-  live2d: { modelIds: { zundamon: null, metan: null, tsumugi: null, yukari: null } },
+  live2d: { modelIds: { zundamon: null, metan: null, tsumugi: null, yukari: null, no7: null, zunko: null, mochiko: null, hau: null } },
   obs: { port: 11180, template: 'default', ttlMs: 12000 },
   goals: { enabled: true, showInApp: false },
   timer: {},
@@ -80,7 +80,7 @@ const mock = window.mock = {
       alwaysOnTop: initial.mascot.characters[character].alwaysOnTop,
       flipX: initial.mascot.characters[character].flipX, expressionsEnabled: true, expressionEpoch: 0,
       modelId: null, generation: 0, stateRevision: 0 })),
-    voicevoxSpeakerIds: { zundamon: 3, metan: 2, tsumugi: 8 },
+    voicevoxSpeakerIds: { zundamon: 3, metan: 2, tsumugi: 8, no7: 29, zunko: 107, mochiko: 20, hau: 10 },
   },
   mascotToggles: new Map(),
   toggleMascotHeader(character, field) {

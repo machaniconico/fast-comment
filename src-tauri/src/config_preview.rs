@@ -478,7 +478,7 @@ async fn change(
         project(sound, &json!(effective.sound_effects));
     }
     let characters = &normalized["mascot"]["characters"];
-    let ids = ["zundamon", "metan", "tsumugi", "yukari"];
+    let ids = config::MascotId::ALL.map(config::MascotId::key);
     let versions = |field: &str| {
         ids.map(|id| {
             characters[id][field].is_boolean().then(|| {
@@ -678,7 +678,8 @@ fn reset_owner(app: &AppHandle, owner: u64) {
             (state.runtime.lock().unwrap().clone(), p.danmaku())
         };
         let _ = app.emit_to("danmaku", "danmaku:settings", payload);
-        let _ = mascot::window::apply_preview(&app, &live, [None; 4], [None; 4], true).await;
+        let cleared = [None; config::MascotId::ALL.len()];
+        let _ = mascot::window::apply_preview(&app, &live, cleared, cleared, true).await;
     });
 }
 
@@ -715,6 +716,7 @@ mod tests {
         for bad in [
             json!({"ui":{"notifySound":true},"obs":{"port":8080}}),
             json!({"tts":{"options":{"bouyomiPath":"bad"}}}),
+            json!({"tts":{"options":{"seikaCtlPath":"bad"}}}),
             json!({"tts":{"options":{"dictionary":[["a","b",false]]}}}),
             json!({"effects":{"rules":[{"keyword":"a","other":false}]}}),
             json!({"mascot":{"characters":{"metan":{"enabled":true}}}}),
