@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 const CONTROL_LIMIT: Duration = Duration::from_secs(55);
 const COOLDOWN: Duration = Duration::from_secs(30);
+const VOICE_SETTLE_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Intent {
@@ -640,6 +641,13 @@ impl Request {
 }
 
 type Gate = Mutex<Option<(Instant, bool)>>;
+type GuiGate = tokio::sync::OwnedMutexGuard<()>;
+type GuiResult = ([Outcome; 2], bool);
+
+enum GuiLaunch {
+    Finished(GuiResult),
+    Settling(Instant, Option<PathBuf>),
+}
 
 struct RecoveryWindow {
     intent: Intent,
@@ -650,6 +658,8 @@ struct RecoveryWindow {
 pub(crate) struct SeikaLauncher {
     os: Arc<dyn Processes>,
     stop: CancellationToken,
+    gui_gate: Arc<tokio::sync::Mutex<()>>,
+    voice_settle_delay: Duration,
     control: Arc<tokio::sync::Mutex<ControlState>>,
     active_control: Mutex<Option<Arc<ControlRun>>>,
     ctl_notice: Mutex<Option<Instant>>,
@@ -663,6 +673,8 @@ impl Default for SeikaLauncher {
         Self {
             os: Arc::new(Native),
             stop: CancellationToken::new(),
+            gui_gate: Default::default(),
+            voice_settle_delay: VOICE_SETTLE_DELAY,
             control: Default::default(),
             active_control: Default::default(),
             ctl_notice: Default::default(),
@@ -813,33 +825,165 @@ impl Request {
         self.gui(cancel, responded).await.0
     }
 
-    async fn gui(&self, cancel: &CancellationToken, mut responded: bool) -> ([Outcome; 2], bool) {
+    async fn launch_gui(
+        &self,
+        product: Product,
+        cancel: &CancellationToken,
+        responded: bool,
+        previous: Option<PathBuf>,
+    ) -> (Outcome, Option<PathBuf>) {
+        if self.intent.paths[product as usize].is_empty() {
+            return (Outcome::NotConfigured, None);
+        }
+        if !self.valid(cancel) {
+            return (Outcome::Cancelled, None);
+        }
+        let request = self.clone();
+        let token = cancel.child_token();
+        let _drop = token.clone().drop_guard();
+        tokio::task::spawn_blocking(move || request.start(product, &token, responded, previous))
+            .await
+            .unwrap_or((Outcome::ProcessCheckFailed, None))
+    }
+
+    async fn lock_gui(&self, cancel: &CancellationToken) -> Option<GuiGate> {
+        // Another request must not start Seika while this one is settling VOICEROID2.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = self.launcher.stop.cancelled() => None,
+            gate = self.launcher.gui_gate.clone().lock_owned() => Some(gate),
+        }
+    }
+
+    async fn gui(&self, cancel: &CancellationToken, responded: bool) -> GuiResult {
         if !self.launcher.os.supported() {
             return ([Outcome::Unsupported; 2], responded);
         }
-        let mut out = [Outcome::NotConfigured; 2];
-        let mut previous = None;
-        let guard = cancel.child_token();
-        let _drop = guard.clone().drop_guard();
-        for p in Product::ALL {
-            let i = p as usize;
-            if self.intent.paths[i].is_empty() {
-                continue;
+        let Some(_gate) = self.lock_gui(cancel).await else {
+            return ([Outcome::Cancelled; 2], responded);
+        };
+        match self.launch_guis(cancel, cancel, responded).await {
+            GuiLaunch::Finished(result) => result,
+            GuiLaunch::Settling(until, previous) => {
+                self.settle_and_launch(cancel, until, previous).await
             }
-            if !self.valid(&guard) {
-                break;
-            }
-            let reachable =
-                p == Product::Seika && (responded || seika::reachable(&self.intent.origin).await);
-            responded |= reachable;
-            let request = self.clone();
-            let token = guard.clone();
-            (out[i], previous) =
-                tokio::task::spawn_blocking(move || request.start(p, &token, reachable, previous))
-                    .await
-                    .unwrap_or((Outcome::ProcessCheckFailed, None));
         }
-        (out, responded)
+    }
+
+    // None means the app-owned task will finish the delayed launch and control.
+    async fn comment_gui(
+        &self,
+        cancel: &CancellationToken,
+        app_cancel: &CancellationToken,
+        responded: bool,
+        cutoff: Instant,
+    ) -> Result<Option<GuiResult>, ()> {
+        if !self.launcher.os.supported() {
+            return Ok(Some(([Outcome::Unsupported; 2], responded)));
+        }
+        // An interrupted comment can leave time for an immediate retry after cutoff.
+        let gate = match self.launcher.gui_gate.clone().try_lock_owned() {
+            Ok(gate) => gate,
+            Err(_) => tokio::select! {
+                biased;
+                _ = sleep_until(cutoff) => return Err(()),
+                gate = self.lock_gui(cancel) => gate.ok_or(())?,
+            },
+        };
+        let request = self.clone();
+        let mut owner = self.clone();
+        owner.scope = LaunchScope::Background;
+        let app_cancel = app_cancel.clone();
+        let cancel = cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let (result, wait) = tokio::sync::oneshot::channel();
+        // Own the continuation before starting VOICEROID2. The launch itself
+        // still checks the comment, but a successful launch may need to settle.
+        tokio::spawn(async move {
+            if app_cancel.is_cancelled() {
+                return;
+            }
+            match request.launch_guis(&cancel, &app_cancel, responded).await {
+                GuiLaunch::Finished(outcomes) => {
+                    drop(gate);
+                    let _ = result.send(Some(outcomes));
+                }
+                GuiLaunch::Settling(until, previous) => {
+                    let _ = result.send(None);
+                    let (outcomes, responded) =
+                        owner.settle_and_launch(&app_cancel, until, previous).await;
+                    drop(gate);
+                    owner
+                        .complete_background(&app_cancel, outcomes, responded, |hint| {
+                            (owner.notify)(hint)
+                        })
+                        .await;
+                }
+            }
+        });
+        wait.await.map_err(|_| ())
+    }
+
+    async fn launch_guis(
+        &self,
+        cancel: &CancellationToken,
+        settle_cancel: &CancellationToken,
+        mut responded: bool,
+    ) -> GuiLaunch {
+        let (voice, previous) = self.launch_gui(Product::Voice, cancel, false, None).await;
+        let delay = self.launcher.voice_settle_delay;
+        let settle = voice == Outcome::Launched
+            && !delay.is_zero()
+            && (!self.intent.paths[1].is_empty() || !self.intent.paths[2].is_empty());
+        let until = Instant::now() + delay;
+        if (!settle || responded) && !self.valid(cancel) {
+            let seika = if self.intent.paths[1].is_empty() && self.intent.paths[2].is_empty() {
+                Outcome::NotConfigured
+            } else {
+                Outcome::Cancelled
+            };
+            return GuiLaunch::Finished(([voice, seika], responded));
+        }
+        if !responded && (settle || !self.intent.paths[1].is_empty()) {
+            let probe_cancel = if settle { settle_cancel } else { cancel };
+            responded = tokio::select! {
+                biased;
+                _ = probe_cancel.cancelled() => false,
+                _ = self.launcher.stop.cancelled() => false,
+                responded = seika::reachable(&self.intent.origin) => responded,
+            };
+        }
+        if settle && !responded {
+            return GuiLaunch::Settling(until, previous);
+        }
+        let (seika, _) = self
+            .launch_gui(Product::Seika, cancel, responded, previous)
+            .await;
+        GuiLaunch::Finished(([voice, seika], responded))
+    }
+
+    async fn settle_and_launch(
+        &self,
+        cancel: &CancellationToken,
+        until: Instant,
+        previous: Option<PathBuf>,
+    ) -> ([Outcome; 2], bool) {
+        while self.valid(cancel) {
+            if Instant::now() >= until {
+                let responded = seika::reachable(&self.intent.origin).await;
+                let (seika, _) = self
+                    .launch_gui(Product::Seika, cancel, responded, previous)
+                    .await;
+                return ([Outcome::Launched, seika], responded);
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = self.launcher.stop.cancelled() => break,
+                _ = sleep_until(until.min(Instant::now() + Duration::from_millis(25))) => {}
+            }
+        }
+        ([Outcome::Launched, Outcome::Cancelled], false)
     }
 
     fn can_control(&self, results: [Outcome; 2], responded: bool) -> bool {
@@ -855,6 +999,17 @@ impl Request {
             _ = cancel.cancelled() => return,
             result = self.gui(cancel, false) => result,
         };
+        self.complete_background(cancel, outcomes, responded, notify)
+            .await;
+    }
+
+    async fn complete_background(
+        &self,
+        cancel: &CancellationToken,
+        outcomes: [Outcome; 2],
+        responded: bool,
+        notify: impl Fn(String),
+    ) {
         if !self.valid(cancel) {
             return;
         }
@@ -921,13 +1076,19 @@ impl Recovery {
         };
         let mut hint = String::new();
         let recovery = async {
-            let (results, answered) = request.gui(&self.cancel, responded).await;
+            let gui = request
+                .comment_gui(&self.cancel, &self.app_cancel, responded, cutoff)
+                .await
+                .map_err(|()| code)?;
+            let settling = gui.is_none();
+            let (results, answered) =
+                gui.unwrap_or(([Outcome::Launched, Outcome::NotConfigured], false));
             for (p, out) in Product::ALL.into_iter().zip(results) {
                 if let Some(s) = out.hint(p) {
                     hint.push_str(&s);
                 }
             }
-            let wants_control = request.can_control(results, answered);
+            let wants_control = !settling && request.can_control(results, answered);
             let control = if wants_control {
                 if !request.valid(&self.cancel) {
                     return Err(code);
@@ -959,7 +1120,7 @@ impl Recovery {
             if !request.valid(&self.cancel) || Instant::now() >= end {
                 return Err(code);
             }
-            if !ready && wants_control {
+            if !ready && (wants_control || settling) {
                 if control.is_some_and(|run| {
                     run.validated.load(Ordering::Relaxed) && !run.token.is_cancelled()
                 }) {
@@ -996,6 +1157,7 @@ pub(super) mod tests {
     pub(crate) struct Fake {
         script: Arc<Script>,
         pub spawns: Mutex<Vec<PathBuf>>,
+        cancel_after_spawn: Mutex<Option<CancellationToken>>,
         pub checks: AtomicUsize,
         indeterminate: AtomicBool,
         fail: AtomicBool,
@@ -1033,6 +1195,9 @@ pub(super) mod tests {
             assert_eq!(cmd.get_args().len(), 0);
             assert_eq!(cmd.get_current_dir(), path.parent());
             self.spawns.lock().unwrap().push(path);
+            if let Some(cancel) = self.cancel_after_spawn.lock().unwrap().take() {
+                cancel.cancel();
+            }
             if self.fail.load(SeqCst) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -1066,6 +1231,7 @@ pub(super) mod tests {
         let os = Arc::new(Fake::default());
         let launcher = SeikaLauncher {
             os: os.clone(),
+            voice_settle_delay: Duration::ZERO,
             ..Default::default()
         };
         let intent = Intent::saved(&cfg).unwrap();
@@ -1355,6 +1521,230 @@ pub(super) mod tests {
         })
         .await
         .unwrap();
+    }
+
+    fn enable_voice_settle(request: &mut Request) {
+        let delay = SeikaLauncher::default().voice_settle_delay;
+        assert_eq!(delay, Duration::from_secs(10));
+        Arc::get_mut(&mut request.launcher)
+            .unwrap()
+            .voice_settle_delay = delay;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn newly_launched_voice_waits_ten_seconds_before_seika() {
+        let (_dir, _, mut r, os) = setup("http://127.0.0.1:1");
+        enable_voice_settle(&mut r);
+        let start = Instant::now();
+        let task = tokio::spawn(async move { r.ensure(&CancellationToken::new(), false).await });
+        wait_for(|| os.spawns.lock().unwrap().len() == 1).await;
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(!task.is_finished());
+        assert_eq!(os.spawns.lock().unwrap().len(), 1);
+        assert_eq!(task.await.unwrap(), [Outcome::Launched; 2]);
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(11));
+        let spawns = os.spawns.lock().unwrap();
+        assert!(spawns[0].ends_with("音 声.EXE"));
+        assert!(spawns[1].ends_with("Seika.exe"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn voice_settle_skips_when_running_or_http_already_responded() {
+        for responded in [false, true] {
+            let (_dir, _, mut r, os) = setup("http://127.0.0.1:1");
+            enable_voice_settle(&mut r);
+            os.running.store(!responded, SeqCst);
+            let start = Instant::now();
+            assert_eq!(
+                r.ensure(&CancellationToken::new(), responded).await,
+                [
+                    if responded {
+                        Outcome::Launched
+                    } else {
+                        Outcome::AlreadyRunning
+                    },
+                    Outcome::AlreadyRunning,
+                ]
+            );
+            assert!(start.elapsed() <= Duration::from_millis(500));
+            assert_eq!(os.spawns.lock().unwrap().len(), usize::from(responded));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn voice_settle_stops_on_cancel_shutdown_or_invalidation() {
+        for action in ["cancel", "shutdown", "config"] {
+            let (dir, _, mut r, os) = setup("http://127.0.0.1:1");
+            enable_voice_settle(&mut r);
+            std::fs::write(dir.path().join("SeikaCtl.exe"), []).unwrap();
+            let current = Arc::new(AtomicBool::new(true));
+            let flag = current.clone();
+            r.current = Arc::new(move |_, _| flag.load(SeqCst));
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let launcher = r.launcher.clone();
+            let task = tokio::spawn(async move { r.background(&token, |_| panic!()).await });
+            wait_for(|| os.spawns.lock().unwrap().len() == 1).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!task.is_finished());
+            match action {
+                "cancel" => cancel.cancel(),
+                "shutdown" => launcher.shutdown().await,
+                _ => current.store(false, SeqCst),
+            }
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(os.spawns.lock().unwrap().len(), 1);
+            assert!(os.stages().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn comment_cutoff_leaves_delayed_gui_and_control_running_in_background() {
+        let (dir, cfg, mut r, os) = setup("http://127.0.0.1:1");
+        enable_voice_settle(&mut r);
+        std::fs::write(dir.path().join("SeikaCtl.exe"), []).unwrap();
+        let mut recovery = Recovery {
+            request: Some(r.clone().for_comment(None)),
+            app_cancel: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+            started: false,
+        };
+        let result = recovery
+            .synthesize(
+                &cfg.tts.options,
+                &cfg.credentials.assistant_seika_password,
+                Some(0),
+                "test",
+            )
+            .await;
+        assert!(recovery.started);
+        assert!(result.is_err());
+        let started = r.launcher.windows.lock().unwrap()[0].start;
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        assert_eq!(os.spawns.lock().unwrap().len(), 1);
+        assert!(os.stages().is_empty());
+        assert!(r.launcher.gui_gate.try_lock().is_err());
+        recovery.cancel.cancel();
+        drop(recovery);
+        // Drive the settle timer, then give real loopback I/O and blocking
+        // process checks time to finish without advancing their deadlines.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        wait_for(|| os.spawns.lock().unwrap().len() == 2).await;
+        wait_for(|| os.stages().len() == 3).await;
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        assert!(os.spawns.lock().unwrap()[1].ends_with("Seika.exe"));
+        assert_eq!(os.stages(), ["waitboot 20", "prodscan", "boothttp"]);
+        assert!(r.launcher.control.lock().await.finished.is_some());
+        assert!(!os.active());
+    }
+
+    #[tokio::test]
+    async fn comment_cancelled_after_voice_spawn_leaves_gui_and_control_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (dir, cfg, mut r, os) = setup_with_options(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            |dir, options| {
+                let assistant = dir.join("AssistantSeika.exe");
+                std::fs::write(&assistant, []).unwrap();
+                options.assistant_seika_path = assistant.display().to_string();
+            },
+        );
+        enable_voice_settle(&mut r);
+        std::fs::write(dir.path().join("SeikaCtl.exe"), []).unwrap();
+        let server = tokio::spawn(async move {
+            // Fail the initial synthesis before headers, then leave the probes unanswered.
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+            listener
+        });
+        let mut recovery = Recovery {
+            request: Some(r.clone().for_comment(None)),
+            app_cancel: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+            started: false,
+        };
+        *os.cancel_after_spawn.lock().unwrap() = Some(recovery.cancel.clone());
+        let comment = tokio::spawn(async move {
+            recovery
+                .synthesize(
+                    &cfg.tts.options,
+                    &cfg.credentials.assistant_seika_password,
+                    Some(0),
+                    "test",
+                )
+                .await
+        });
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(4), comment)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(super::super::SpeechOutput::Nothing)
+        ));
+        let _listener = server.await.unwrap();
+        assert_eq!(os.spawns.lock().unwrap().len(), 1);
+        let voice_started = r.launcher.gates[Product::Voice as usize]
+            .lock()
+            .unwrap()
+            .unwrap()
+            .0;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert_eq!(os.spawns.lock().unwrap().len(), 1);
+        assert!(os.stages().is_empty());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        wait_for(|| os.spawns.lock().unwrap().len() == 2).await;
+        assert!(voice_started.elapsed() >= VOICE_SETTLE_DELAY);
+        assert!(os.spawns.lock().unwrap()[1].ends_with("AssistantSeika.exe"));
+        wait_for(|| os.stages().len() == 3).await;
+        assert_eq!(os.stages(), ["waitboot 20", "prodscan", "boothttp"]);
+        let control = tokio::time::timeout(Duration::from_secs(6), r.launcher.control.lock())
+            .await
+            .unwrap();
+        assert!(control.finished.is_some());
+        assert!(!os.active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn comment_waiting_for_background_gui_stops_at_cutoff() {
+        let (_dir, cfg, mut r, os) = setup("http://127.0.0.1:1");
+        enable_voice_settle(&mut r);
+        let app_cancel = CancellationToken::new();
+        let owner = r.clone();
+        let token = app_cancel.clone();
+        let background = tokio::spawn(async move { owner.background(&token, |_| {}).await });
+        wait_for(|| os.spawns.lock().unwrap().len() == 1).await;
+        assert!(r.launcher.gui_gate.try_lock().is_err());
+
+        let mut recovery = Recovery {
+            request: Some(r.clone().for_comment(None)),
+            app_cancel: app_cancel.clone(),
+            cancel: app_cancel.child_token(),
+            started: false,
+        };
+        let result = recovery
+            .synthesize(
+                &cfg.tts.options,
+                &cfg.credentials.assistant_seika_password,
+                Some(0),
+                "test",
+            )
+            .await;
+        assert!(recovery.started);
+        assert!(result.is_err());
+        let started = r.launcher.windows.lock().unwrap()[0].start;
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        assert_eq!(os.spawns.lock().unwrap().len(), 1);
+        assert!(!background.is_finished());
+        assert!(r.launcher.gui_gate.try_lock().is_err());
+        app_cancel.cancel();
+        background.await.unwrap();
     }
 
     #[tokio::test]
