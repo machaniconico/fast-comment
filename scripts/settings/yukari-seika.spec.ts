@@ -70,6 +70,7 @@ async function fixture(page: Page, backend: Backend, enabled = true, seikaConfig
     const invocations: Invocation[] = []
     const probes: { resolve: (value: unknown) => void, reject: (error: unknown) => void }[] = []
     const audio: { state: AudioObservation, element: EventTarget }[] = []
+    const visibility: Record<string, boolean> = {}
     const models = [{ id: model, name: '結月ゆかり PSD fixture', kind: 'psd', psd: 'fixture.psd', files: { 'fixture.psd': 'fixture-digest' } }]
     const listener = {
       platform: 'youtube', authorId: 'viewer', authorName: '受け入れリスナー', displayName: '受け入れリスナー',
@@ -78,7 +79,7 @@ async function fixture(page: Page, backend: Backend, enabled = true, seikaConfig
     const state = () => ({ config: structuredClone(config), revision, epoch,
       previewSync: { epoch, seq }, warnings: [], protectedOAuth: [], assistantSeikaPasswordConfigured: seikaConfigured })
     const snapshot = (character: typeof chars[number]) => ({
-      character, ...(config.mascot.characters[character]), visible: false, expressionsEnabled: true,
+      character, ...(config.mascot.characters[character]), visible: visibility[character] ?? false, expressionsEnabled: true,
       expressionEpoch: 0, generation: 1, stateRevision: revision, modelId: config.live2d.modelIds[character],
     })
     const emit = (event: string, payload: unknown) => {
@@ -133,6 +134,12 @@ async function fixture(page: Page, backend: Backend, enabled = true, seikaConfig
             config.mascot.characters[character].enabled = args.enabled
             revision++
             return { revision, snapshot: snapshot(character) }
+          }
+          case 'mascot_set_visible': {
+            const character = args.character as typeof chars[number]
+            visibility[character] = args.visible
+            revision++
+            return snapshot(character)
           }
           case 'live2d_status': return { sdk: 'missing', models, modelIds: config.live2d.modelIds, knownModels: [] }
           case 'live2d_select_model': {
@@ -255,9 +262,14 @@ test('settings_yukari_shows_first_run_guide_after_enabling_without_moving_focus'
   await enabled.press('Space')
   await expect(enabled).toBeChecked()
   await expect(enabled).toBeFocused()
-  const toggle = mascotRow(page).locator('#mascot-toggle-yukari')
+  const row = mascotRow(page)
+  const visibilityToggle = row.locator('#mascot-visible-yukari')
+  const toggle = row.locator('#mascot-toggle-yukari')
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
   await expect(openGuide).toBeHidden()
+  await expect(visibilityToggle).toBeEnabled()
+  await page.keyboard.press('Tab')
+  await expect(visibilityToggle).toBeFocused()
   await page.keyboard.press('Tab')
   await expect(toggle).toBeFocused()
   await page.keyboard.press('Enter')
@@ -647,4 +659,38 @@ test('new mascot model selections survive preview cancellation independently', a
     await expect(row.getByLabel(/を有効にする/)).toBeChecked()
     await expect(row.locator('#model-' + character)).toHaveValue(model)
   }
+})
+
+test('mascot summary visibility toggle switches state without opening details', async ({ page }) => {
+  await fixture(page, 'voicevox')
+  await openSettings(page)
+  const row = mascotRow(page, 'yukari')
+  const toggle = row.locator('#mascot-visible-yukari')
+  const detailToggle = row.locator('#mascot-toggle-yukari')
+  const status = row.getByRole('status').first()
+  await expect(detailToggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(status).toHaveText('非表示')
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await expect(toggle).toHaveAttribute('aria-label', '結月ゆかりを表示する')
+  await expect(toggle).toBeEnabled()
+
+  await toggle.click()
+  await expect(status).toHaveText('表示中')
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  await expect(toggle).toHaveAttribute('aria-label', '結月ゆかりを非表示にする')
+  await expect(detailToggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(row.locator('#mascot-detail-yukari')).toBeHidden()
+  await expect.poll(async () => (await calls(page, 'mascot_set_visible')).at(-1)?.args).toEqual({ character: 'yukari', visible: true })
+
+  await toggle.click()
+  await expect(status).toHaveText('非表示')
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await expect(toggle).toHaveAttribute('aria-label', '結月ゆかりを表示する')
+  await expect.poll(async () => (await calls(page, 'mascot_set_visible')).at(-1)?.args).toEqual({ character: 'yukari', visible: false })
+
+  const offRow = mascotRow(page, 'zundamon')
+  const offToggle = offRow.locator('#mascot-visible-zundamon')
+  await expect(offRow.getByRole('status').first()).toHaveText('非表示')
+  await expect(offToggle).toBeDisabled()
+  await expect(offToggle).toHaveAttribute('aria-pressed', 'false')
 })

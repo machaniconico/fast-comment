@@ -375,7 +375,15 @@
             }} />
           {enabled ? 'ON' : 'OFF'}
         </label>
-        <span class="window-state" role="status">{snapshot ? snapshot.visible ? snapshot.flipX ? '表示中（反転）' : '表示中' : '非表示' : '状態未取得'}</span>
+        <button type="button" class="window-state" id={'mascot-visible-' + id}
+          aria-pressed={!!snapshot?.visible}
+          aria-label={snapshot ? (snapshot.visible ? name + 'を非表示にする' : name + 'を表示する') : name + 'の表示状態'}
+          aria-labelledby={expanded.has(id) ? 'mascot-visible-label-' + id : undefined}
+          disabled={!!pendingMascot || !!updatingVisibility || !snapshot || (!snapshot.enabled && !snapshot.visible)}
+          onclick={() => toggleVisible(id)}>
+          <span class="visibility-label" id={'mascot-visible-label-' + id}>{name}の表示状態を切り替え</span>
+          <span role="status">{snapshot ? snapshot.visible ? snapshot.flipX ? '表示中（反転）' : '表示中' : '非表示' : '状態未取得'}</span>
+        </button>
         <button type="button" class="detail-toggle" id={'mascot-toggle-' + id} aria-label={name + 'の詳細'}
           aria-expanded={expanded.has(id)} aria-controls={'mascot-detail-' + id}
           onclick={() => toggleRow(id)}>詳細</button>
@@ -636,18 +644,53 @@
   .slot { min-width: 0; border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
   .slot-summary {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 47px 8em auto;
+    grid-template-columns: minmax(0, 1fr) 47px auto auto;
     align-items: center;
     gap: 5px;
     padding: 3px;
     font-size: 12px;
   }
   .character-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 700; }
-  .window-state { justify-self: start; padding-inline: 3px; }
+  .window-state {
+    justify-self: start;
+    min-height: 28px;
+    padding: 3px 8px;
+    white-space: nowrap;
+  }
+  .visibility-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  .window-state[aria-pressed="true"] {
+    color: var(--settings-select-text, #fff);
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 20%, var(--settings-select-bg, #282f33));
+    border-color: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 60%, var(--settings-select-bg, #282f33));
+  }
+  .window-state[aria-pressed="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 28%, var(--settings-select-bg, #282f33));
+    border-color: var(--tts-summary-accent, #7fc8ff);
+  }
+  .window-state[aria-pressed="true"]:active:not(:disabled) {
+    background: color-mix(in srgb, var(--tts-summary-accent, #7fc8ff) 36%, var(--settings-select-bg, #282f33));
+    border-color: var(--tts-summary-accent, #7fc8ff);
+  }
+  .window-state:focus-visible {
+    outline: 2px solid var(--tts-summary-accent, #7fc8ff);
+    outline-offset: 2px;
+  }
+  .window-state:disabled { opacity: 0.55; cursor: default; }
   .slot-summary .check { gap: 4px; min-height: 28px; }
   .check input { margin: 0; }
   .check:has([aria-disabled="true"]) { cursor: default; opacity: 0.55; }
-  .detail-toggle { min-height: 28px; min-width: 28px; padding: 3px 7px; }
+  .detail-toggle { min-height: 28px; min-width: 28px; padding: 3px 7px; white-space: nowrap; }
   .slot-detail, .detail-fields, .detail-fields label, .outfit-field {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
