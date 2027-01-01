@@ -63,6 +63,7 @@ fn slot(enabled: bool, show_on_startup: bool, always_on_top: bool) -> Value {
         "showOnStartup": show_on_startup,
         "alwaysOnTop": always_on_top,
         "flipX": false,
+        "defaultExpression": "neutral",
     })
 }
 
@@ -78,7 +79,8 @@ fn assert_canonical(value: &Value) {
     assert_eq!(models.len(), MascotId::ALL.len());
     for key in super::assistant_seika::CHARACTERS {
         let row = rows[key].as_object().unwrap();
-        assert_eq!(row.len(), 4);
+        assert_eq!(row.len(), 5);
+        assert_eq!(row["defaultExpression"], "neutral");
         for flag in ["enabled", "showOnStartup", "alwaysOnTop", "flipX"] {
             assert!(row[flag].is_boolean(), "{key}.{flag}");
         }
@@ -2458,4 +2460,78 @@ async fn multi_mascot_dispatch_retries_without_redrawing_or_reformatting() {
         }
         assert_eq!(engine.take_requests(), expected, "選択 ID {selected}");
     }
+}
+
+#[tokio::test]
+async fn multi_mascot_appearance_preview_cancel_save_and_restart() {
+    use fast_comment_lib::acceptance::AppHarness;
+    async fn snapshot(app: &AppHarness, id: MascotId) -> Value {
+        app.invoke(window_label(id), "mascot_snapshot", json!({}))
+            .await
+            .unwrap()
+    }
+    let dir = tempdir().unwrap();
+    let app = AppHarness::open(dir.path()).await.unwrap();
+    let saved = app.invoke("main", "get_config", json!({})).await.unwrap();
+    let epoch = &saved["previewSync"]["epoch"];
+    let other = snapshot(&app, Zundamon).await;
+    let original = snapshot(&app, Metan).await;
+    assert_eq!(original.get("psdOutfit"), Some(&Value::Null));
+    let preview = |seq, row: Value| {
+        json!({
+            "epoch":epoch,"seq":seq,"baseRevision":saved["revision"],
+            "patch":{"mascot":{"characters":{"metan":row}}}
+        })
+    };
+    let face = json!({"defaultExpression":"worried"});
+    let both = json!({"defaultExpression":"worried","psdOutfit":" A "});
+    for (seq, row, revision) in [(1, face, 1), (2, both.clone(), 2), (3, both.clone(), 2)] {
+        app.invoke("main", "preview_config", preview(seq, row))
+            .await
+            .unwrap();
+        let state = snapshot(&app, Metan).await;
+        assert_eq!(state["stateRevision"], revision);
+        assert_eq!(state["defaultExpression"], "worried");
+        assert_eq!(state["generation"], original["generation"]);
+        assert_eq!(state["expressionEpoch"], original["expressionEpoch"]);
+        assert_eq!(snapshot(&app, Zundamon).await, other);
+    }
+    assert_eq!(snapshot(&app, Metan).await["psdOutfit"], "A");
+    app.invoke(
+        "main",
+        "clear_config_preview",
+        json!({"epoch":epoch,"seq":4}),
+    )
+    .await
+    .unwrap();
+    let cleared = snapshot(&app, Metan).await;
+    assert_eq!(cleared["defaultExpression"], "neutral");
+    assert_eq!(cleared.get("psdOutfit"), Some(&Value::Null));
+    let mut candidate = saved["config"].clone();
+    candidate["mascot"]["characters"]["metan"] = both;
+    app.invoke("main", "update_config", json!({
+        "newConfig":candidate,"baseRevision":saved["revision"],"previewBarrier":{"epoch":epoch,"seq":5}
+    })).await.unwrap();
+    assert!(app
+        .invoke(
+            "main",
+            "preview_config",
+            preview(3, json!({"psdOutfit":null}))
+        )
+        .await
+        .is_err());
+    let reopened = AppHarness::open(dir.path()).await.unwrap();
+    let state = snapshot(&reopened, Metan).await;
+    assert_eq!(state["psdOutfit"], "A");
+    assert_eq!(state["defaultExpression"], "worried");
+
+    let mut saved = reopened.invoke("main", "get_config", json!({})).await.unwrap();
+    saved["config"]["mascot"]["characters"]["metan"]["psdOutfit"] = Value::Null;
+    reopened.invoke("main", "update_config", json!({
+        "newConfig":saved["config"], "baseRevision":saved["revision"],
+        "previewBarrier":{"epoch":saved["previewSync"]["epoch"],"seq":1}
+    })).await.unwrap();
+    let disk: Value = serde_json::from_slice(&reopened.disk_bytes().await).unwrap();
+    assert!(disk["mascot"]["characters"]["metan"].get("psdOutfit").is_none());
+    assert_eq!(snapshot(&reopened, Metan).await.get("psdOutfit"), Some(&Value::Null));
 }

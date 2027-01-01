@@ -1,6 +1,8 @@
+import type { MascotExpression } from '../../lib/ipc.ts';
+
 const PRIORITY = ['nod', 'thinking', 'laugh', 'happy', 'surprised'] as const;
 type Reaction = typeof PRIORITY[number];
-type Face = Exclude<Reaction, 'nod'> | 'sad' | 'angry' | 'shy';
+type Face = Exclude<MascotExpression, 'neutral'>;
 
 export interface Parameter {
   id: string;
@@ -108,6 +110,12 @@ const FALLBACKS: Record<Face, readonly Parameter[]> = {
     { id: 'ParamBrowRY', value: -1, blend: 'overwrite' },
   ],
   shy: [{ id: 'ParamCheek', value: 1, blend: 'overwrite' }],
+  worried: [
+    { id: 'ParamBrowLY', value: -0.6, blend: 'overwrite' },
+    { id: 'ParamBrowRY', value: -0.6, blend: 'overwrite' },
+    { id: 'ParamBrowLForm', value: -1, blend: 'overwrite' },
+    { id: 'ParamBrowRForm', value: -1, blend: 'overwrite' },
+  ],
   thinking: [
     { id: 'ParamBrowLY', value: -0.6, blend: 'overwrite' },
     { id: 'ParamBrowRY', value: -0.3, blend: 'overwrite' },
@@ -115,7 +123,7 @@ const FALLBACKS: Record<Face, readonly Parameter[]> = {
 };
 
 function expressionParameters(face: Face, rig: Rig): readonly Parameter[] {
-  return face === 'thinking' ? FALLBACKS.thinking
+  return face === 'thinking' || face === 'worried' ? FALLBACKS[face]
     : rig.expressions[EXPRESSION_NAMES[face]] ?? FALLBACKS[face];
 }
 
@@ -135,18 +143,21 @@ function mouthOpen(state: Animation, now: number): number | undefined {
   return unit((first + (second - first) * (sample - index)) / 255);
 }
 
-export function mapParameters(state: Animation, rig: Rig, now: number, expressionsEnabled = true) {
+export function mapParameters(state: Animation, rig: Rig, now: number, expressionsEnabled = true,
+  defaultExpression: MascotExpression = 'neutral') {
   const reaction = state.reaction;
   const age = reaction ? now - reaction.startedAt : Infinity;
   const face = reaction?.value;
-  const weight = expressionsEnabled && face && face !== 'nod' && age < EXPRESSION_MS
+  const reactionWeight = expressionsEnabled && face && face !== 'nod' && age < EXPRESSION_MS
     ? Math.min(unit(age / 90), unit((EXPRESSION_MS - age) / 270)) : 0;
+  const base = expressionsEnabled && defaultExpression !== 'neutral' ? defaultExpression : undefined;
+  const active = face !== 'nod' && reactionWeight > 0 ? face : base;
   const seconds = now / 1000;
 
   return {
-    face: face !== "nod" && weight > 0 ? face : undefined,
-    expression: face && face !== 'nod' && weight > 0 ? expressionParameters(face, rig) : [],
-    weight,
+    face: active,
+    expression: active ? expressionParameters(active, rig) : [],
+    weight: reactionWeight || (base ? 1 : 0),
     nod: face === 'nod' && age >= 0 && age < NOD_MS
       ? -13 * Math.sin(Math.PI * age / NOD_MS) ** 2 : 0,
     blink: unit(Math.abs(seconds % 4 - 2) * 9),

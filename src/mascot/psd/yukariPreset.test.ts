@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { writePsd, type Layer } from 'ag-psd'
-import { decodePsd } from './decode.ts'
-import { inferPsdRig } from './rig.ts'
+import { decodePsd, readPsdManifest } from './decode.ts'
+import { extractPsdOutfits, inferPsdRig } from './rig.ts'
 import { detectSakamotoTsumugi, detectSakamotoYukariV12, detectSakamotoZundamonV3 } from './rigPresets.ts'
 
 const face = '!表情'
@@ -396,4 +396,22 @@ test('yukari_v12_real_requires_required_groups_not_rasters', () => {
     const layers = yukariV12Layers().map(layer => layer.name === name ? pixel(name) : layer)
     assert.ok(!detectSakamotoYukariV12(fixture({ children: layers }).manifest), name)
   }
+})
+
+test('Yukari switches only the outfit across all expressions, blinks and speech stages', () => {
+  const bytes = encode({ width: 2, height: 2 })
+  const original = decodePsd(bytes)
+  const choices = extractPsdOutfits(readPsdManifest(bytes))
+  assert.deepEqual(choices, extractPsdOutfits(original.manifest))
+  assert.deepEqual(choices.map(c => c.label), ['全部セット', '別衣装'])
+  assert.deepEqual(decodePsd(bytes, 'unknown').frames, original.frames)
+  const changed = decodePsd(bytes, choices[1].id)
+  const path = (id: number) => original.manifest.layers[id - 1].path.join('/')
+  assert.equal(changed.frames.size, 54)
+  for (const [key, ids] of original.frames) {
+    const next = changed.frames.get(key)!.map(path)
+    assert.deepEqual(next.filter(p => p.startsWith('!服/')), ['!服/*別衣装/別衣装の上着'])
+    assert.deepEqual(next.filter(p => !p.startsWith('!服/')), ids.map(path).filter(p => !p.startsWith('!服/')))
+  }
+  assert.ok(![...changed.images.keys()].map(path).some(p => p.startsWith('!服/*全部セット/')))
 })

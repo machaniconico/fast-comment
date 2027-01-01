@@ -688,6 +688,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mascot_appearance_preview_preserves_explicit_clear() {
+        let mut saved = AppConfig::default();
+        for id in config::MascotId::ALL {
+            saved.mascot.characters[id].psd_outfit = Some("A".into());
+            let key = id.key();
+            let patch = |row: Value| json!({"mascot":{"characters":{(key):row}}});
+            let (cfg, response) =
+                prepare(&saved, patch(json!({"defaultExpression":"happy"}))).unwrap();
+            assert_eq!(cfg.mascot.characters[id].psd_outfit.as_deref(), Some("A"));
+            assert_eq!(response, patch(json!({"defaultExpression":"happy"})));
+            for clear in [Value::Null, json!(" "), json!("B\t")] {
+                let (cfg, response) = prepare(&saved, patch(json!({"psdOutfit":clear}))).unwrap();
+                assert_eq!(response, patch(json!({"psdOutfit":null})));
+                assert_eq!(cfg.mascot.characters[id].psd_outfit, None);
+                assert_eq!(overlay(&saved, &response).unwrap(), cfg);
+            }
+            for bad in [json!({"defaultExpression":"nod"}), json!({"psdOutfit":3})] {
+                assert!(prepare(&saved, patch(bad)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn participation_preview_stop_and_rollback_reuse_the_roster() {
         use crate::bus::ParticipationObsSnapshot;
         let mut saved = AppConfig::default();
