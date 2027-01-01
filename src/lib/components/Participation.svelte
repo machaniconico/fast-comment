@@ -1,9 +1,15 @@
 <script lang="ts">
+  import { draft } from '../settingsDraft.svelte';
+  const rules = $derived(draft.effective?.participation);
   import { onMount, onDestroy } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import type { Participant } from '../ipc';
   import {
     clearParticipants,
+    copyTextToClipboard,
+    getObsUrl,
+    publishParticipationState,
+    isTauri,
     getParticipants,
     pickNextParticipant,
     pickRandomParticipant,
@@ -14,20 +20,50 @@
   let actionError: string = $state('');
   let unlisten: (() => void) | null = null;
   let destroyed = false;
+  let copying = $state(false);
+  let copied = $state(false);
+  let copyError = $state('');
+  let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function copyObsUrl() {
+    if (copying) return;
+    clearTimeout(feedbackTimer);
+    copying = true;
+    copied = false;
+    copyError = '';
+    try {
+      const url = await getObsUrl('participation');
+      if (!url) throw new Error('OBS URLを取得できませんでした');
+      if (destroyed) return;
+      await copyTextToClipboard(url);
+      if (destroyed) return;
+      copied = true;
+      feedbackTimer = setTimeout(() => { copied = false; }, 2000);
+    } catch {
+      copyError = 'OBS URLをコピーできませんでした。もう一度お試しください。';
+    } finally {
+      copying = false;
+    }
+  }
 
   const waiting = $derived(participants.filter((p) => !p.picked));
   const picked = $derived(participants.filter((p) => p.picked));
 
   onMount(async () => {
+    if (!isTauri()) return;
+    void publishParticipationState().catch((e) => {
+      actionError = `OBS表示の更新に失敗しました: ${String(e)}`;
+    });
     try {
-      const current = await getParticipants();
-      if (!current) return;
-      participants = current;
+      let received = false;
       const fn = await listen<Participant[]>('participants-updated', (event) => {
+        received = true;
         participants = event.payload;
       });
-      if (destroyed) fn();
-      else unlisten = fn;
+      if (destroyed) return fn();
+      unlisten = fn;
+      const current = await getParticipants();
+      if (!destroyed && !received && current) participants = current;
     } catch (e) {
       actionError = `参加者一覧の取得に失敗しました: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -35,6 +71,7 @@
 
   onDestroy(() => {
     destroyed = true;
+    clearTimeout(feedbackTimer);
     unlisten?.();
   });
 
@@ -76,12 +113,21 @@
 </script>
 
 <div class="participation">
+  {#if rules}
+    <p>{rules.enabled ? '参加キーワード「' + rules.keyword + '」' + (rules.max ? '（上限 ' + rules.max + ' 人）' : '') : '参加受付は停止中です'}</p>
+  {/if}
   <div class="action-row">
     <button class="primary-btn" onclick={onPickNext} disabled={waiting.length === 0}>次の人</button>
     <button class="secondary-btn" onclick={onPickRandom} disabled={waiting.length === 0}>ランダム</button>
     <button class="danger-btn" onclick={onClear} disabled={participants.length === 0}>全消去</button>
+    <button class="secondary-btn copy" onclick={copyObsUrl} aria-disabled={copying}>
+      <span aria-live="polite">{copying ? 'コピー中…' : copied ? 'コピー済み' : 'OBS URLをコピー'}</span>
+    </button>
   </div>
 
+  {#if copyError}
+    <p class="error" role="alert">{copyError}</p>
+  {/if}
   {#if actionError}
     <p class="error">{actionError}</p>
   {/if}
@@ -155,6 +201,10 @@
   .primary-btn { background: #1976d2; }
   .secondary-btn { background: #37474f; }
   .danger-btn { background: #7f1d1d; }
+
+  .copy { min-width: 10em; }
+  .copy[aria-disabled="true"] { cursor: progress; }
+  .copy:focus-visible { outline: 2px solid #90caf9; outline-offset: 2px; }
 
   .primary-btn:disabled, .secondary-btn:disabled, .danger-btn:disabled {
     opacity: 0.45;

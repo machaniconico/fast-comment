@@ -243,6 +243,7 @@ mod tests {
 
     fn stream(platform: Platform, title: Option<&str>, url: &str) -> LiveStream {
         LiveStream {
+            orientation: Default::default(),
             platform,
             channel_identifier: "channel".into(),
             stream_id: "stream".into(),

@@ -86,14 +86,14 @@ JSON は `serde(rename_all = "camelCase")` で UI/OBS に流す。
 
 ```rust
 LiveStream { platform, channel_identifier /*設定の identifier そのまま。ツイキャスだけは抽出した screen_id の小文字(URL・大文字の保存値も同じキーに揃え、原文のクエリ・フラグメントを持ち出さない)*/, stream_id, title: Option<String>,
-             url, started_at_ms: Option<u64> }
+             url, started_at_ms: Option<u64>, orientation: StreamOrientation }
 LiveEvent  = Started(LiveStream) | Ended { platform, channel_identifier }
 ```
 
 - 送出は `try_send` のみ。満杯・切断なら warn を出して破棄し、Source は止まらない(`sources::send_live_event`)。`SourceManager::with_live_tx` で渡す。
 - `stream_id`(配信 1 回を表す ID)を確定できない時は `Started` を送らない(重複防止ができないため)。
 - 配信 ID / 開始時刻 / URL:
-  - YouTube(チャンネル指定行のみ): videoId / `microformat>playerMicroformatRenderer>liveBroadcastDetails>startTimestamp`(推測。`youtubeOverrides.paths.liveResolveStartTimestampPaths` で改行区切り上書き)/ `https://www.youtube.com/watch?v={id}`。対象 videoId と `isLive` / `isLiveNow` が同じ動画オブジェクト(`videoDetails` / 同じ player response の `liveBroadcastDetails`)に属すると確認できない場合(待機枠、別動画だけが `isLive`、HTML 近傍文字列のみ)は送らない(チャット接続の判定とは別)。新しい videoId を接続した時に `Started`、未配信確定時に `Ended`(初回確認を含む)。
+  - YouTube(チャンネル指定行のみ): videoId / `microformat>playerMicroformatRenderer>liveBroadcastDetails>startTimestamp`(推測。`youtubeOverrides.paths.liveResolveStartTimestampPaths` で改行区切り上書き)/ `https://www.youtube.com/watch?v={id}`。対象 videoId と `isLive` / `isLiveNow` が同じ動画オブジェクト(`videoDetails` / 同じ player response の `liveBroadcastDetails`)に属すると確認できない場合(待機枠、別動画だけが `isLive`、HTML 近傍文字列のみ)は送らない(チャット接続の判定とは別)。新しい videoId ごとに配信中を確認した時に一度だけ `Started`、チャンネルの全枠が未配信と確定した時に `Ended`(初回確認を含む)。
   - Twitch: Helix `streams[0].id` / `started_at` / `https://www.twitch.tv/{login}`。配信 ID が変わった時だけ `Started`、未配信の確認(初回を含む。未配信が続く間は再送しない)で `Ended`。検知は `twitchOauth` / `twitchClientId`+`twitchClientSecret` に加え、`twitchClientId` だけでも Device Code ログイン(`twitch_auth.rs`)のトークンで動く(未ログインの間は何もしない)。
   - ニコ生: embedded-data の `/program/nicoliveProgramId`(取れず設定値が `lv数字` ならそれ)/ `/program/beginTime`(epoch 秒または ms。推測)/ `https://live.nicovideo.jp/watch/{lv}`。ポインタは `niconicoOverrides.endpoints` の `programIdPointer` / `beginTimePointer` で上書き可。watch セッション開始で `Started`。`Ended` は番組が未配信と確認できた時だけ(視聴ページの `/program/status` が `ON_AIR` 以外、または watch WS の disconnect 理由が `END_PROGRAM`)。HTTP タイムアウト・解析失敗・WS エラー・正常 Close など配信状態を確認できない切断では送らない(再接続で `Started` が再送されるため、受け側は配信 ID で重複を弾く)。
 - 受信側(`lib.rs`)は現状デバッグログに出すだけ。投稿処理は後続 PR。
@@ -121,6 +121,9 @@ trait Source {
 - emotes タグ(`id:start-end,...`)から本文を Fragment 分割。
 
 ### 4.2 YouTube (`youtube/`) — 仕様変更耐性が最重要
+- 単体指定は videoId・watch URL・youtu.be・`/live/<videoId>`・`/shorts/<videoId>` に対応する。単体指定では X 自動告知を行わない。
+- **live_resolve.rs**: チャンネル指定では `/@handle` または `/channel/UC…` の `/live` と `/streams` を並行取得し、20 秒間隔で再確認する。`/streams` の ytInitialData 内の各動画の LIVE バッジ・isLive 等を探索する。取得失敗時は `/live` 単独で動作する。videoId を重複排除し、1 チャンネル最大 4 枠のチャットとメタデータを並行受信する。連続 3 回見つからなかった枠だけ停止する。
+  - `/streams` で追加した枠の告知には watch ページの配信確認を要する(§3.1)。Shorts の URL・reelWatchEndpoint・shortsLockupViewModel・isShortsEligible 等は Vertical。player response の microformat または formats / adaptiveFormats の寸法で横長は Horizontal、縦長は Vertical。判別不能と他プラットフォームは Unknown。
 - **official_stream.rs**: `credentials.youtubeApiKey` が設定済みなら、YouTube Data API v3の
   `liveChatMessages.streamList` (gRPC server streaming) を最優先する。`videos.list` で
   `activeLiveChatId` を解決し、`nextPageToken` を引き継いで長時間接続する。
@@ -253,21 +256,46 @@ trait Source {
 
 - **ローカル API**: `Bus::obs_app(..., extra)` で、パスが `/api` か `/api/` で始まる要求を既存 OBS ルータの CORS レイヤより外側のミドルウェアで丸ごと API ルータへ振り分ける(末尾スラッシュ等で旧 fallback に落とさない)。API ルータは独自の fallback を持つ。内蔵テンプレ名 `api` は予約。既存ルートは Host 検査・認証を追加しない(§15)。
 
-## 6. TTS 層 (`tts/`) — 3バックエンドをアダプタ化
+## 6. TTS 層 (`tts/`) — 読み上げ方式とハイブリッド動作
 
 ```rust
 trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn available(&self) -> bool; }
 ```
 - **bouyomi.rs**: 棒読みちゃん。`TCP 127.0.0.1:50001` にバイナリコマンド送信(コマンド0x0001, 速度/音量/声質/トーン/文字コードUTF-8/本文)。
 - **voicevox.rs**: VOICEVOX。`POST /audio_query` → `POST /synthesis` でwav取得 → 再生(UIへ送って再生 or rodio)。既定 `http://127.0.0.1:50021`。
-- **webspeech**: 実再生はUI側(`speechSynthesis`)。Rustは「読み上げ対象テキスト」イベントをUIへ送るだけ。
-- ルーティング: 設定で優先バックエンド選択。優先が `available()==false` なら Web Speech へフォールバック。
+- **webspeech**: 実再生はUI側(`speechSynthesis`)。Rust が本文、速度、音程、実効音量、声を UI に送る。
+- **seika.rs** は AssistantSeika の HTTP 機能を使用する。接続確認・起動済み判定・復旧時の話者確認に GET `/AVATOR2` を呼び、発話は POST `/SAVE2/{cid}` に `talktext` と指定された効果だけを送る。接続期限は 2 秒、一覧は 5 秒・256 KiB、合成は 15 秒・16 MiB。PCM（8/16/24/32 bit）および IEEE Float（32/64 bit）を受理し、共通 RIFF パーサーで長さと振幅を取得する。
+- POST `/SAVE2/{cid}` の初回応答が HTTP 408・500・503 の場合のみ、250 ms 待って同じ接続先・認証・CID・本文・効果で 1 回再送し、2 回目の結果を使う。GET、クライアント側タイムアウト、WAV 検証失敗はこの再送の対象外。エラー本文は通知・ログに出さない。404 などの起動復旧は従来どおり。
+- 新規プロファイルでは `tts.enabled=true`、`tts.backend=webSpeech`。読み上げオプションは `readName=false`、`zundamonStyle=true`、`masterVolume=0.7`。既存設定で各項目が欠けている場合は順に true、false、未指定とする。
+- `tts.backend` は未割当コメントと手動・抽選・ウェルカム・実績の既定。担当がいる場合は行の明示割当を優先する。継承時は既定に従い、ゆかりだけは既定が VOICEVOX 系（AivisSpeech を含む）または棒読みちゃんなら AssistantSeika を使う。`tts.enabled=false` または既定 `none` は明示割当を含め全発話を止める。
+- 使用エンジンは既定と ON 行の解決結果から `none` と重複を除いた集合。稼働対象は既定が `none` なら空、それ以外は使用エンジンと同じ。`tts.enabled` は起動判定に影響しない。Windows 起動時の VOICEVOX は保存済みの稼働対象・種別・自動起動フラグ・ローカル URL を確認する。棒読みちゃんは起動時、通常の全体保存後、キャラ ON の即時確定後に保存済みの稼働対象なら端末のパス・昇格・重複防止の既存判定を 1 回行う。
+- **seika_launcher.rs**（Windows）。保存済みの稼働対象に AssistantSeika があり、少なくとも一方にパスがある場合、アプリ起動時とキャラ OFF → ON の確定時に非同期で起動を確認する。通常の全体保存では新たに稼働対象になった時か、稼働中に空でないパスを追加・変更した時だけ確認する。失敗・競合・取込・プレビュー・パスの削除だけでは起動しない。実行直前にも保存済みの対象と設定を照合する。
+- VOICEROID2 → AssistantSeika の順で個別に確認し、前者の初期化を待たない。正規化した実行ファイルが同じなら後者を起動しない。Windows のプロセス一覧でフルパスかファイル名（設定名・標準名、大文字小文字を区別しない）が一致する場合や列挙失敗時は起動を見送る。Seika は認証なしの GET で 500 ms 以内にヘッダーが返った場合も起動済みとする（認証エラーを含む）。各製品で最終確認と起動を直列化し、失敗時やパス変更時も起動試行から 30 秒は再起動しない。引数なし・実行ファイルの親ディレクトリ・通常権限で直接起動し、終了時にも子を停止しない。失敗通知は製品ごとに 30 秒間隔とし、パス・接続情報・本文を出さない。
+- **コメント合成の復旧**。通常の SAVE2 でヘッダー前の通信失敗（接続タイムアウトを含む）または 404 の場合、保存済みの稼働対象・正規化した接続先とユーザー名を確認して起動判定を行う。404 自体を Seika 応答済みの証拠とする。接続後のタイムアウト、認証・入力・音声形式のエラー、手動文・告知・両形式のテスト・接続確認は復旧対象外。Windows 以外、無効な接続先、起動または稼働を確認できた対象がない場合は待たない。
+- 初回失敗から起動処理を含め最長 10 秒。認証付き AVATOR2 を 250 ms 間隔・各 750 ms 以内で調べ、実効 CID（0 を含む）検出時または 8 秒時点に同じ本文・話者・資格情報・効果で SAVE2 を 1 回だけ再試行する。確定的な認証・API エラーでは打ち切る。同じ保存内容で 30 秒間は復旧期限を共有し、中断後も残り時間だけ使う。待機中のコメントは既存 FIFO の上限・期限と通常の初回合成を維持する。成功時は通常の WAV 再生、失敗時は製品別の案内を必要に応じて既存警告に含め、リスナー設定を反映した Web Speech に 1 回だけ切り替える。
+- 一時停止時は有効設定で稼働対象の棒読みちゃんへ停止・消去を送る。再開時は直近の停止先と現在の稼働対象の接続先に各 1 回送る。WAV の後の Talk は音声長＋50 ms まで待つ。スキップで解放、消去・停止で取消。逆順と Web Speech 隣接では重なり得る。
+- main の `test_tts { backend, character? }` はプレビュー確定後に共通 FIFO へ固定文を登録する。対象は共通の声か、その方式を使う ON 行。受付時と処理開始時に確認し、担当抽選・履歴更新・リスナー・枠・自動起動を省く。満杯時は既存ジョブを残して拒否する。失敗時は代替発話をせず、接続先を含めない警告を毎回 1 件通知する。引数なしは従来の戻り値と棒読みちゃんへの直接送信、Seika のキュー投入を維持する。
+- 使用する設定と担当はジョブ開始時に確定。Seika の CID はリスナー → 入場時の枠 → ゆかり担当時の個別値 → 全体の順。未設定・失敗時は枠の声を除いた Web Speech に進む。警告はエンジン別に 30 秒超の間隔で出し、Seika の全モードで通知時刻を共有する。
+- WAV は共通 FIFO と masterVolume を使用する。通常コメントは 1 件先読みし、対象指定テストは先行 WAV の終了まで合成を待つ。
 - 読み上げ整形: 名前/本文の読み方、URL省略、絵文字除去、長文カット等(設定可)。
+- 設定の「ずんだもん語尾に変換」(`tts.options.zundamonStyle`)を有効にすると、§6.2 の担当条件を満たすコメント本文の語尾を Rust で変換する。処理順は絵文字除去 → URL 省略 → 辞書 → 語尾変換 → テンプレート → 長文カット。手動・抽選・ウェルカム読み上げは語尾変換を省く。
+- 棒読みちゃんのテスト読み上げはプレビューの反映を待ち、自動起動せず有効設定で「読み上げテストです」を共通整形し、テンプレートを省いて送る。語尾変換を ON にすると「読み上げテストなのだ」になる。
 - 枠ごとの上書き(`channels[].overrides`、データ形式は §10): 判定順は 全体の `backend`(親スイッチ。枠は読み上げを開けない)→ リスナーのミュートと `skip_tts` → 枠の `ttsEnabled=false` → 既存のフィルタ(`should_speak`)。枠の設定は全体を狭めるだけ。エンジンは枠で選べない。
-  - 声は項目ごとに リスナー > 枠 > 全体 で解決する(`effective_voice`)。枠の声は全体で選んでいるエンジンの項目だけが効く。他のエンジンの項目は保存するが使わない。速度・音程はリスナーと全体だけ。
-  - 声はキューに入れた時点で確定する(`stamp_channel_voice`)。保存後にキューに残っている分は古い声で読む。
-  - UI は枠チップの右クリック「この枠の設定…」のダイアログだけ(選択肢は「全体に従う」「この枠は読まない」と声の項目)。読まない枠のチップには「読まない」の印を出す。
+  - 声は項目ごとに リスナー > 枠 > 全体 で解決する。VOICEVOX の担当キャラには §6.2 の個別設定または標準 ID も使う(`effective_voice`)。枠の声はその発話の解決先エンジンの項目だけが効く。他のエンジンの項目は保存するが使わない。速度・音程はリスナーと全体だけ。
+  - 枠の声はキューに入れた時点で確定する(`stamp_channel_voice`)。保存後にキューに残っている分は古い声で読む。
+  - 「この枠の設定…」は設定内のボタン、枠名のクリック、右クリックメニューから開く。設定内ではドラフト、枠チップでは有効プレビューまたは保存値に基づき、使用エンジンごとの声を同時表示する。枠の revision で保存し、全体のドラフトは確定しない。非表示の保存値を保ち、競合時は引き続き表示される同じ方式の編集差分だけ再適用する。読まない枠のチップには「読まない」の印を出す。
   - 枠を読み上げ OFF にすると、その枠の未読み上げ分をキューから捨てる(`purge_disabled_channel_tts`)。「この枠の設定」ダイアログの保存(`set_channel_overrides`)でも、設定画面の全体保存(`update_config`)でも同じ。
+
+### 共通の読み上げ音量
+
+ヘッダーのスピーカーボタンを開くと、上段で読み上げの ON / OFF、下段で音量を操作できる。ボタンのツールチップに読み上げ状態と音量を表示し、OFF・未設定・音量 0% ではアイコンに斜線を表示する。未設定時は ON / OFF 切替を無効にする。開くとスライダーにフォーカスし、Esc で閉じてスピーカーボタンへ戻る。外側のクリックでも閉じる。
+
+このポップオーバーと設定の「TTS（読み上げ）」で同じ音量を 0〜100%（1% 刻み）で調整する。OFF・未設定でも音量は操作できる。0% は無音で、読み上げの有効状態、停止状態、キューを変更しない。共通倍率を `m` とする。
+
+- VOICEVOX / AivisSpeech は再生中の同じ `Audio.volume` に即時反映し、次の WAV にも再生前に適用する。合成用の `voicevoxParams.volumeScale` は独立しており、音量操作で再合成しない。
+- Web Speech は通常・フォールバックとも Rust で `clamp(webSpeechVolume, 0, 1) × m` を計算する。基準値の既定は 1 で、0 も保持する。
+- 棒読みちゃんの通常・テスト発話は Talk パケットに `round(clamp(bouyomiVolume, 0, 100) × m)` を入れる。基準値が -1 の場合、共通音量が未指定なら本体既定の -1 を送り、明示調整後は 100 を基準にする。100% に戻すと明示値 100 になる。制御パケットは変えない。
+- Web Speech と棒読みちゃんでは、有効設定の更新後にワーカーが処理を始める発話から適用する。送出済みの発話の音量は維持する。
 
 ### 6.1 読み上げ辞書
 
@@ -278,6 +306,61 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 - 「追加」(既定)は保存済みの辞書を優先し、元の文字列による `(from, regex)` が同じ項目を飛ばして追記する。「置き換え」は確認後に辞書全体を入れ替え、同じ内容への置き換えでも画面に反映する。不正な項目しかない入力は保存せずエラーにする。辞書を空にできるのは、書き出し形式で `entries` が明示的に空の配列のときだけ。
 - 入力と取り込み後の辞書はそれぞれ最大 1000 件。設定画面からの保存は上限超過をエラーにする。起動時に設定ファイルから読み込む場合は先頭 1000 件を残し、警告をログに出す。
 - URL は HTTPS のみ。DNS 解決結果すべてを検査し、ループバック・プライベート・リンクローカル・CGNAT・マルチキャスト・未指定などの非公開アドレスを IPv4 / IPv6 および IPv4 射影を含めて拒否する。検査済み IP に接続先を固定する。リダイレクトは最大 3 回で毎回再検査し、DNS から本文まで全体で 10 秒、本文は最大 256 KiB。`Accept-Encoding: identity` を指定し、gzip の展開は行わない。`Content-Type` にかかわらず本文を JSON として検証する。取得はメインウィンドウの専用 IPC のみで、URL やトークンをログに含めない。
+
+### 6.2 複数マスコットとコメント読み上げ
+
+新規プロファイルでは全キャラの有効化・起動時表示は OFF、表情は OFF、反応は担当のみ。既存設定で表情・反応が欠けている場合はそれぞれ ON・表示中の全員とする。
+
+| 固定順 | ID | ウィンドウラベル | OBS で選ぶタイトル | VOICEVOX 標準 ID |
+| --- | --- | --- | --- | --- |
+| 1 | `zundamon` | `mascot-zundamon` | fast-comment マスコット（ずんだもん） | 3 |
+| 2 | `metan` | `mascot-metan` | fast-comment マスコット（四国めたん） | 2 |
+| 3 | `tsumugi` | `mascot-tsumugi` | fast-comment マスコット（春日部つむぎ） | 8 |
+| 4 | `yukari` | `mascot-yukari` | fast-comment マスコット（結月ゆかり） | なし（AssistantSeika CID） |
+
+#### 表示と操作
+
+- 保存済み ON の行ごとに初回表示時に `mascot.html` から透過・枠なしの独立ウィンドウを 1 枚生成する。起動時だけ `enabled && showOnStartup` で自動表示する。保存で ON にした後は「表示する」を使う。素材がなければ設定方法を案内する。
+- 移動・リサイズ・最前面・左右反転は各ウィンドウで独立する。非表示、閉じる操作、OFF は描画と配送を止めてウィンドウを再利用し、音声は続ける。OFF で表示中なら設定反映のたびに非表示を再試行する。最前面のセッション値は再表示でも維持する。編集中は変更行だけに適用し、破棄時はプレビュー前の手動ピンを復元する。OS 操作失敗時も他行を処理し、成功した操作の状態と保存後の警告を返す。
+- 「左右反転」は対象行に即時プレビューし、取消で開始前の向きに戻す。最前面と同様に、プレビュー中のヘッダー操作は同じプレビューの再送と取消に優先し、次のプレビュー変更時には新しい値を適用する。保存・インポート成功時に保存値が変わった項目だけ確定値を優先する。失敗時はドラフトを保持し、保存前の遅延プレビューは `previewBarrier` で破棄する。
+- 最前面・左右反転の設定を保存値に戻してもプレビューは反映する。設定差分がなくなった場合は「元に戻す」を表示し、保存ボタンは無効にする。取消と全体保存の成功時にプレビューを終了し、保存値が変わらなかった項目は手動値を復元する。
+- ヘッダーの「反転」は実行時のみで、設定の revision とファイルを変更しない。素材切替・再表示・無関係な保存でも維持し、Live2D・PSD 共通の canvas に CSS の `scaleX(-1)` を適用する。反転単独では対象行の `stateRevision` だけを 1 進め、再読込せず表情と口パクを継続する。同値以下の通知は両画面で無視する。
+- 予期しない破棄はインスタンスを照合して当該行だけ非表示にし、素材世代を更新する。次回表示で再生成する。メイン終了時は新規表示を止め、非表示分を含めすべての破棄を試みる。
+- メインの `mascot_snapshot` は固定順の `windows` と Rust で定義した `voicevoxSpeakerIds` を返す。各マスコットには自分の行だけ返す。行は `character, enabled, visible, alwaysOnTop, flipX, expressionsEnabled, expressionEpoch, modelId, stateRevision, generation`。メインと対象だけに `mascot-state` を送り、購読後に取得した初期状態・イベント・操作結果を行別の `stateRevision` で統合する。各番号は 0 始まり。状態を更新するたびに `stateRevision` を進め、表示・有効化・モデル・素材の更新で `generation` を進める。表情設定が ON/OFF で切り替わるたびに `expressionEpoch` を進める。
+- `mascot_set_visible({character, visible})` と素材管理はメイン専用。マスコットはイベント購読・解除と `mascot_snapshot`、`mascot_window_action`（drag / hide / toggle_pin / toggle_flip / resize）、`live2d_active_model` のみ。実ラベルで対象を決め、明示のキャラ指定と子ウィンドウ生成を拒否する。旧ラベルと未知の `mascot-` ラベルは全拒否。メインのモデル解決はキャラ指定必須。応答のキャラと世代が一致する時だけ描画する。
+- 各行のセットアップで標準話者の接続確認、配布先案内、素材登録を行う。「VOICEVOX を使う」は全体のバックエンドとエンジンをドラフトに反映する。ON/OFF やモデル設定で全体話者 ID と語尾設定は変えない。モデル・Cubism Core・VOICEVOX は同梱しない。
+- Live2D 素材はアプリデータの `live2d/` に保存する。利用条件に同意した場合のみ Cubism Core 5-r.5 を導入する。ai-teacher の検証済み Core を優先し、なければ公式 ZIP を取得して ZIP と Core の SHA-256 を検証する。
+- ai-teacher と Steam の VTube Studio の候補、または指定したフォルダ / ZIP / model3.json / PSD からモデルを取り込む。選択・解除・削除は即時反映し、モデル選択の変更は設定の revision に反映する。配信は `live2d://localhost/` に限定し、登録ファイルと Core のハッシュを確認する。
+- PSD は標準 Downloads 直下と立ち絵候補の直下も限定探索する。フォルダ・ZIP は model3.json 優先、なければ単一 PSD を登録する。PSD v1、64 MiB 以下、描画は 8 bit RGB のレイヤー素材に対応する。models.json の kind 省略は live2d とし、psd のときは psd にファイル名を記録する。キャラごとのモデル ID と読み上げ選択は共通。
+- PSD は Cubism 不要。Worker でレイヤーを分類し、坂本アヒル式ゆかり ver1.2・つむぎ・ずんだもん V3 のプリセットまたは名前から表情を判定する。Canvas 2D で口パク、瞬き、呼吸、うなずき、表情を描画し、モデル切替時は Canvas を再生成する。
+- ゆかりの PSD はレイヤー階層の署名で判定する。一体型と分離型の眉・目を排他的に選び、瞬きは分離型の目だけを置換する。閉口時は表情の静止口、発話時は開け小・大を使用する。任意差分は通常表情や PSD の既定表示で補い、署名不足時は汎用リグを使う。
+- ゆかりの PSD 口パクはキャラクターが `yukari` のときだけ適用する。半開→全開の上昇閾値は 0.55、全開→半開の下降閾値は 0.52、全開の最小保持は 24 ms。閉口保持 60 ms と無音 0.02 は他キャラと共通で、他キャラの PSD は下降 0.55・全開保持なしを維持する。 閉口候補（0.02 以上 0.10 未満）では、全開直後でも全開の 24 ms 保持より閉口保持（半開・60 ms）を優先する。
+- ゆかりの継承・各行の明示割当も §6 の稼働対象判定に含む。スキップ・キュー消去・一時停止・終了は処理中の復旧を中断し、音声・代替発話・警告を送らない。先行 WAV のスキップ時も先読み中の復旧は中断する。通常の先読み合成は維持する。
+- ゆかりのセットアップから全方式で接続先・自動起動パス・声を編集できる。解決先が Seika 以外ならその旨を表示する。接続欄はセットアップと TTS 設定で二重に表示しない。リスナーの CID は常時編集でき、他方式の声と独立に保持する。
+- Live2D 描画対応版は Windows で `pnpm fetch:live2d` を実行してからビルドする。Framework 未取得時は案内を表示する。取得時はマスコットで WebGL2 描画を行い、非表示時に解放し、コンテキスト復帰時は再構築する。
+
+
+#### 話者・声・語尾
+
+- TTS 設定は既定、固定 4 行の割当、使用エンジンごとの設定の順。OFF 行も事前設定できる。既定 OFF 中も ON 行の明示割当を表示し、保存できても発話しない旨を示す。既定横の VOICEVOX 接続・モデル一覧は従来どおり既定が棒読みちゃん・Seika 以外のとき表示する。
+- ゆかりの VOICEVOX と他 3 行の Seika はリスナー・枠の指定がなければ共通の声を使う。語尾変換は方式に依存しない。キューから取り出した時点の TTS とマスコット設定を待機中も維持し、外部方式の失敗時は担当を保ったまま Web Speech のリスナー声、全体声の順で解決する。
+
+- 単一ワーカーが待機期限、pause、epoch、除外設定と整形後の空白を確認し、合成前に同じ有効設定から TTS と ON 行を取得する。表示・素材・エンジン疎通は抽選に影響しない。0 人なら従来 TTS、1 人なら確定、複数なら固定順から均等抽選する。`avoidConsecutive` は 2 人以上なら直前の当選者だけを候補から外す。乱数失敗時は警告して最初の候補を採用する。
+- TTS 設定では、バックエンド横の「接続・モデル取得」で選択中エンジンの話者を取得する。キャラ行の「接続確認」は VOICEVOX の話者一覧に選択中の ID があるか確認する。話者の変更はライブプレビューと保存の対象。棒読みちゃんの接続確認は TCP 接続だけを試す。明示した VOICEVOX の接続確認では起動後に再試行できる。自動取得・テスト発話からは起動しない。接続先・種別・認証入力の変更後やパネル消失後は古い応答を反映しない。
+- 当選履歴は最初の await 前に更新し、先読み、失敗、取消、設定変更、全員 OFF を挟んでも維持する。再起動時に消える。VOICEVOX はリスナー → 枠 → 担当の個別話者 ID → 担当標準 ID → 全体（既定 1）の順で ID 0 も尊重する。AivisSpeech、棒読みちゃん、Web Speech は従来の声を使う。VOICEVOX 系で全体と異なる ID の 4xx は全体 ID で 1 回だけ再試行する。Web Speech への切替では枠の声を外し、担当と整形済み本文を維持する。
+- 語尾変換 ON なら、担当がずんだもんの時に本文だけを変換する。全行が継承の旧設定では全員 OFF 時にも従来の変換を維持する。手動・抽選・ウェルカム・実績・疎通は担当なし。専用入力は System、Youtube、channel が `system`、native_id が false で、ID が `tts-text-` から始まるか `tts-connection-test` と完全一致するもの。配信由来 System は種別フィルターを通して抽選し、WAV では口パクするがコメント反応は付けない。
+
+#### リアクションと口パク
+
+- 担当の音声と反応は ON・表示中の行へ送り、全員への反応はさらにモデル選択済みの行に限る。到着時にモードを確定し、`allVisible` は読み上げの有無にかかわらず全配送先へ積む。`speakerOnly` は分類結果をキュー内だけに保持し、担当へ WAV の最初の playing、Web Speech の送出成功、棒読みちゃんの送信成功のいずれかで 1 回だけ積む。全員 OFF、TTS OFF、担当が配送対象外、取消・期限切れ・押し出し・枠 OFF による破棄では振替や再送をしない。
+- NG・ローカル非表示の判定を通過した新着コメントが対象。履歴・バックフィル・コンボ更新は `route.uncounted` で除外する。SuperChat / Bits は驚き、Gift / Membership は笑顔を優先する。通常コメントは末尾の `?` / `？` で考える表情、末尾の `草`・英単語や URL に含まれない `w` / `ｗ`（連続可）で笑い、その他でうなずく。
+- 全員共通の「表情の変化を有効にする」は Live2D と PSD に即時反映し、保存時に確定する。OFF では表示中の表情を解除し、笑顔・笑い・驚き・考え込みをうなずきに置き換える。口パク・まばたき・呼吸・揺れは継続する。
+- Rust は約 16ms ごとに反応と直近の口パク状態を `mascot-frame` としてマスコットウィンドウへ送る。同種の反応をまとめ、驚き・笑顔・笑い・考える表情・うなずきの順で最大 3 種を保持する。ペイロードは `sequence`、`generation`、抽出時の `expressionEpoch`、`reactions`、必要時の `lipSync`。同じ世代では、表情設定が OFF の状態を受け取ったとき、または `expressionEpoch` が変わったときに表示中の表情を解除する。表情設定が OFF、またはフレームと現在の状態の `expressionEpoch` が異なる場合、フレームの表情をうなずきに置き換える。口パクの省略は継続、`null` は閉口を表す。
+- VOICEVOX と AssistantSeika の PCM / IEEE Float WAV は Rust で 20ms ごとの振幅ピークを 0〜255 に量子化する。上限は 1,500 点（30 秒）。VOICEVOX の未対応・不正な形式は振幅列を省略して既存の音声再生へ渡す。AssistantSeika で PCM / IEEE Float として検証できなければ Web Speech に切り替える。メインの FIFO は `tts-audio` の旧文字列形式も再生できる。
+- Rust は登録直前に口パク用の 20ms ピーク列だけを発話ごとに補正する。最大値 P が 8 以下なら全点 0、166 以上なら無変更。その他は各点 p を `round(max(p − 8, 0) × min(166 / (P − 8), 3.2))` に変換する。WAV と生ピークは変更しない。Live2D・PSD は非有限値を 0 として補間する。
+- TTS core の epoch 確認と同じロック内で、WAV 送出前に UUID・担当・素材世代・振幅・任意の反応を Rust に登録する。メインへの音声は UUID と WAV だけ。送出失敗は当該登録だけを取り消す。開始待ち最大 50 件と現在 1 件を保持し、最初の waiting で昇格して古い登録を破棄する。スキップ・一時停止・消去は登録を解放してから取消を送る。再生中のスキップでは合成中の先読みを保持する。
+- メイン専用の同期 `mascot_tts_playback` へ FIFO 順に UUID、状態、再生位置を通知する。旧振幅入力は検証だけ行う。未登録 ID、昇格前の playing、旧世代の通知は無視する。playing で担当だけが実位置から口パクし、waiting・ended・error・canceled で閉じる。振幅がなければ口パクしない。行別に世代と sequence を検証する。
+- Live2D はモデルの exp3（`exp_smile`、`exp_laugh`、`exp_surprise`、`exp_sad3`、`exp_angry`、`exp_shy`）またはパラメータで表情を作る。通常時も `EyeBlink` グループ（代替は左右の目の開き）と `ParamBreath` を動かす。うなずきは `ParamAngleY`、発話中の口の開きは `LipSync` グループ（代替は `ParamMouthOpenY`）を表情より後に適用する。非表示時は描画を止め、再表示時は古い世代の表情・発話を破棄する。
 
 ## 7. モデレーション (`moderation.rs`) — ローカル処理 + 配信側(P6 Phase 1)
 
@@ -316,19 +399,21 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 
 ### 8.1 拡張UI機能(実装済み)
 
+- 設定タブとツールの目標・弾幕は同じ編集内容を使う。タブを移ってもライブ反映と入力を維持し、ヘッダー直下に「未保存の設定変更があります」と「保存」「元に戻す」を表示する。「設定を保存」とバーの「保存」は同じ処理。同期状況、入力エラー、保存後の警告もこの領域で知らせる（§10）。
+
 MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/OFF・パラメータ調整可、未使用時は既定 OFF のものが多い。
 
 - **弾幕オーバーレイ** (`DanmakuOverlay.svelte`, `danmaku.ts`): ニコ生風に画面を横切る流れるコメント。
   - **デスクトップ窓**: 専用の透過・クリックスルー(`set_ignore_cursor_events`)・最前面(`set_always_on_top`)ウィンドウ。capability は `src-tauri/capabilities/danmaku.json`(`windows: ["danmaku"]`)。ゲーム配信画面の上に直接重ねる用途。
   - **OBSテンプレ**: `templates/danmaku/`(§9)。OBSブラウザソース用。
-  - レーン(行)割当で重なりを回避。文字幅は canvas 計測、不可時はCJK/半角の概算でフォールバック。`system` 種別は流さない。設定は localStorage(`fc.danmaku`)に永続化し、Tauri イベントで即時反映。
+  - レーン(行)割当で重なりを回避。文字幅は canvas 計測、不可時はCJK/半角の概算でフォールバック。`system` 種別は流さない。独立弾幕の 9 項目は保存操作時だけ localStorage(`fc.danmaku`) に書く。子画面は通知を購読してから `get_danmaku_preview` で取得し、epoch と seq で古い応答を除外する。解除後は保存値を使う。
   - **精密追突防止スケジューラ**: 各レーンは直近投入コメントの `{t, w, s}`(投入時刻/幅/速度 px秒)を保持し、新規コメントの速度と相対比較して「頭被り(`A=(prev.w+gap)/prev.s`)」と「追突=速い後続が遅い先行を追い越す(`B=(base+(sNew-prev.s)*dur)/sNew`)」の両方を防ぐ最小投入間隔 `max(A,B)` を満たすレーン(slack 最大)を選ぶ。高負荷で全レーンが埋まると最も早く空くレーンに相乗り(劣化許容)。デスクトップ窓と OBS テンプレで同一アルゴリズム(パリティ必須)。
   - **表示領域(area)**: コメントを流す縦帯を `full`(全体)/`top`(上半分)/`bottom`(下半分)に制限可能(中央のゲーム画面を空ける)。デスクトップは弾幕設定の「表示領域」セレクト、OBS は `?area=` で指定(不正/未指定は `full`)。
   - **端フェード**: 右端の出現(0→6%)と左端の消失(94→100%)を opacity アニメ(`danmaku-fade`)で柔らかく。移動アニメ(`danmaku-fly`)の linear タイミングは不変で、撤去は `animationName==='danmaku-fly'` 側のみ(2アニメでの二重/早期撤去を防ぐ)。全体不透明度(`?opacity=`/`--opacity`)と要素フェードは乗算合成。
   - **連投まとめ(×N)**: 同一本文(名前前置前の素の本文 `core` をキー)の連投を `COALESCE_WINDOW_MS`(1500ms)内なら1つの弾幕に集約し `×N` カウント表示(『草』『w』『888』のスパム抑制)。流れるコメント(非gift/非system)のみ対象。集約は既存要素のテキスト書き換えのみで `lanePrev`(追突防止状態)は触らない。撤去/間引き時に集約マップから掃除(OBSは `size<32` ガード)。デスクトップは設定トグル、OBS は `?coalesce=0` で無効化(既定 ON)。
   - **投げ銭固定強調弾幕**: SuperChat/Bits/メンバーは流さず画面上部に `PIN_SEC`(8秒)固定表示してフェード撤去(ニコ生 `ue` コマンド風・見逃し防止)。同時 `PIN_MAX`(6件)・最古から間引き・最新を上。半透明角丸ボックス+種別色。デスクトップは設定トグル(タイマは `onDestroy` で `clearTimeout` しリーク防止)、OBS は `?pin=0` で無効化(既定 ON、OFF時は従来通り流す)。
 - **コメント投稿** (`CommentComposer.svelte`, `sources/twitch_send.rs`, `sources/youtube_send.rs`): 自分でコメントを送信。Twitch は IRC、YouTube は公式Data API `liveChatMessages.insert` で送信する。YouTube認証はシステムブラウザ + loopback redirect + Authorization Code/PKCE、scopeは`youtube.force-ssl`。refresh tokenはOS資格情報ストア、access tokenは期限付きメモリキャッシュに保持し、受信ホットパスへ処理を追加しない。コメント投稿と YouTube 公式投票 (§19.2) に使う配信中の`liveChatId`は`liveBroadcasts.list`で解決して60秒キャッシュする。
-- **参加型配信の管理** (`Participation.svelte`, `Raffle.svelte`): キーワード(既定「参加」)での参加登録、先着/ランダム抽選、専用タブ。既定 OFF。
+- **参加型配信の管理** (`Participation.svelte`, `Raffle.svelte`): キーワード(既定「参加」)での参加登録、先着/ランダム抽選、専用タブ。既定 OFF。「OBS URLをコピー」は停止中も使用可。現在の待受ポートで §9 の participation URL を生成する。選出済みは参加中、未選出は待機列。受付停止は名簿を保持し、再開で再表示する。全消去は受付状態を変えない。
 - **投げ銭パネル** (`DonationPanel.svelte`): SuperChat/Bits/メンバーを通常コメントと分けて表示(アプリ内タブ / OBS `?only=gift`)。既定 OFF。
 - **アンケート** (`Poll.svelte`): 「ツール ▾」からコメント投票を開始・終了し、5 種類のグラフで結果を表示。OBS に同じ結果を配信する(§19)。
 - **配信振り返りダッシュボード** (`Dashboard.svelte`, `Sparkline.svelte`): コメント数・視聴者推移などの集計表示。
@@ -341,6 +426,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
   - キーワードエフェクトは §9.2。アプリ内エフェクト有効時は、YouTube匿名リアクションの絵文字別増分を専用16msバッチIPCで受け、右端寄りに浮上・フェード表示する。初回pollはrolling windowの再送分なので、再接続時の重複を避けるため統計・演出とも更新しない。描画数は画面幅別の上限を設け、`prefers-reduced-motion` では演出を省略する。コメント/TTS/OBSには混ぜない。
 - **マルチカラム表示** (`MultiColumnView.svelte`): チャンネル/種別ごとの複数列ビュー。
 - **設定/モデレーションのポータビリティ** (`ConfigPortability.svelte`, `ModerationPortability.svelte`): 設定・NG/ハイライトのエクスポート/インポート。
+  - 保存済みの既定・OFF 行を含む明示割当・話者・効果を移行する。未保存プレビューは含めず、旧形式の欠落行は継承に戻す。固定 4 行の `ttsBackend` は Seika の秘密値と一致しても固定語彙として扱う。接続先フィルターと端末値優先の規則を維持する。
   - 設定の書き出しは `export_config`、読み込みは `import_config` で行い、どちらも Rust 側(`backup.rs` の `export_config` / `merge_import`)で資格情報を扱う。UI は受け取った JSON に外観設定を添えて表示・保存するだけで、`get_config` の値を書き出さない。両 IPC はメインウィンドウ以外からの呼び出しを固定文言で拒否する。
   - ファイルは `{ schema: "fast-comment/settings-v2", version: 2, exportedAt, config, appearance }`。読み込みは旧形式(`schema: "fast-comment/settings"`、または schema なし)も受け付ける。schema を変えたのは、v0.8.0 までの版が `credentials` の無いファイルを読み込んで今の資格情報を空にしないため(旧版は schema が違うファイルを拒否する)。
   - 書き出す JSON には `credentials` の欄を入れない(鍵・トークン・Cookie に加え、Client ID と Twitch のユーザー名も含む欄全体)。`xOverrides.bearerToken` と `youtubeOverrides.apiKey` も入れない。`tts.options.bouyomiPath` も入れない(Windows のユーザー名を含みうる。読み込みは今の値を残すので不要)。URL の欄(`tts.options.voicevoxUrl`、`xOverrides.endpoints`、`niconicoOverrides.endpoints`、`twitcastingOverrides.endpoints`)はユーザー情報(`user:pass@`)を消す(解析できず `@` を含む値は空にする)。欄の一覧と URL の処理は自動バックアップ(§10.1)と同じ定数・関数を使う。
@@ -348,7 +434,8 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
   - 読み込みで今の値をそのまま残す欄: `credentials` 全体、`xOverrides.bearerToken`、`youtubeOverrides.apiKey`、`xOverrides.endpoints`(ログイン cookie の送り先なので、ファイルが指す接続先へ今の cookie を送らない)、`xPost.callbackPort` と `twitcasting.callbackPort`(今の Client ID に登録した redirect URI と揃える)、`tts.options.bouyomiPath` と `tts.options.bouyomiLaunchElevated`(ファイルを読み込んだだけで、任意の exe を昇格つきで起動させない)。この一覧は復元(§10.1)と同じ定数を使う。ファイルに欄が無い・空でも今の値を空にせず、今の値が無い欄はファイルに値があっても取り込まない。
   - 読み込みでファイルの値を使う URL の欄: `niconicoOverrides.endpoints`、`twitcastingOverrides.endpoints`。ユーザー情報は消して取り込む(旧版のファイルに残るユーザー情報を持ち込まない)。
   - 読み上げの本文の送り先(`tts.options.voicevoxUrl` と `tts.options.bouyomiHost`)は、ファイルの値のホストがこの PC(`localhost`、127.0.0.0/8、`::1`)の時だけファイルの値を使う(URL はユーザー情報を消す)。それ以外のホストや解析できない値なら今の値を残し、今の値と違っていた時は固定文言「読み上げの接続先は、この PC 以外を指していたため今の設定のままにしました。」を `warnings` で返す。ポート(`bouyomiPort` と、この PC を指す URL の中のポート)はファイルの値を使う。URL は reqwest と同じ `url::Url` で解析する。
-  - 読み込みでは、保存の後に棒読みちゃんを自動起動しない(通常の設定保存は従来どおり起動する)。読み込みで読み上げのバックエンドが棒読みちゃんに変わった時は、固定文言「棒読みちゃんは自動では起動しません。」を `warnings` で返す。
+  - 読み込みでは、保存の後に棒読みちゃんを自動起動しない(通常の設定保存は従来どおり起動する)。読み込みでキャラ専用を含む棒読みちゃんが新たに稼働対象になった時は、固定文言「棒読みちゃんは自動では起動しません。」を `warnings` で返す。
+  - AssistantSeika と VOICEROID2 の起動パスも JSON に含めない。取込時は保存ロック内で端末の値を優先し、空欄・旧設定での欠落も維持する。取込直後の起動判定は行わない。
   - X に未接続で API モードを選べない時(`update_config` なら拒否する条件)、読み込みは全体を拒否せず `xPost.mode` だけ今の値に残し、固定文言「X の投稿方式は今の設定のままにしました。」を `warnings` で返す。
   - 読み込みは `xPost.enabled` を必ず false にする(ファイルが true でも、今が true でも)。今の資格情報と他人のファイルの `xPost`・`ownStream` の組み合わせで、確認なしに投稿させないため。ファイルか今の設定のどちらかで有効だった時は、固定文言「X の自動告知は取り込み後に無効にしました。設定画面で確認してから有効にしてください。有効にする前に、自分の配信(ownStream)の設定も確認してください。」を `warnings` で返し、UI が表示する。UI は、保存の後の画面の読み直しに失敗した時も `warnings` を表示する。
   - 既知の限界。無効にする保存と配信開始が同時に来ると、読み込む前の設定(自分の設定)で告知を投稿することがある。
@@ -361,7 +448,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 - 各テンプレは index.html + style.css + app.js の独立した静的サイト。`/ws` に接続し、届いた batch を描画する。ユーザーが CSS を差し替えて見た目をカスタムできる。
 - OBS には「ブラウザソース」で `http://127.0.0.1:11180/?template=<name>&ws=ws://127.0.0.1:11180/ws&channel=...` を指定。`template` 未指定時は `default`。OBS ポート変更時は `ws` も同じポートを指す。
-- 出荷済みテンプレ(14種):
+- 出荷済みテンプレ(15種):
 
   | テンプレ | 用途 |
   |---|---|
@@ -375,11 +462,13 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
   | `goals-retro` | 目標バーのレトロ版(角枠・ブロック状ゲージ。`app.js` は `goals` と同一、スキン指定は効かない) |
   | `donation` | 投げ銭(SuperChat/Bits)サマリー |
   | `timer` | カウントダウン/アップタイマー |
+  | `participation` | 参加中と待機列の透過表示。推奨 512×640、最大 6 人 / 8 人 |
   | `poll` | アンケートの集計・結果(透過背景、`/poll` WS、推奨 800×600。§19) |
   | `danmaku` | ニコ生風に画面を横切る弾幕(後述 §8.1) |
   | `trophy` | 実績解除を等級別のアイコン・色で1件ずつ表示(チャット非表示、`?duration=<秒>` 既定5秒) |
   | `effects` | キーワードエフェクト(透過背景に絵文字等を CSS アニメで描く。推奨 1920x1080。§9.2) |
 
+- **参加型**: `http://127.0.0.1:11180/?template=participation&ws=ws://127.0.0.1:11180/ws`。テンプレが `/ws?participation=1` を購読する（`true` も可、既定は購読なし）。接続直後と変更時に全体を `{"participation":{"open":true,"active":["星野🎮"],"waiting":["みずき"],"activeTotal":1,"waitingTotal":1}}` として送る。タブや channel に依存せず、Rust が約16ms単位で集約し、更新は同一 tick の既存フレームの後に送る。各配列は名簿順の先頭20人分の表示名のみ（書記素単位で省略記号込み128 UTF-8バイト以内、空なら「名前なし」）。人数は全件。停止中は open=false、両配列は空、人数は0。受付中の空名簿は open=true。停止・両方空・切断時は透明。片方だけ空なら「なし」。高さに合わせて行数を減らし「ほか N 人」を表示。`maxQueue` は既定8、整数を1〜20に制限し、高さに余裕があれば8人超も表示できる。
 - 共通クエリパラメータ: `ws`(接続先), `channel`(フィルタ), `only=gift`(投げ銭のみ) 等。テンプレ間で `max` の意味が異なる点に注意 — 通常overlayでは「表示行数の上限」、`danmaku` では「同時アニメDOM数の上限(MAX_ACTIVE)」。`danmaku` 専用: `dur`(横断秒数)/`size`(文字px)/`opacity`/`name`(名前前置)/`outline`(縁取り)/`area`(`full`/`top`/`bottom` 表示縦帯)/`coalesce`(連投まとめ ×N、`0`で無効)/`pin`(投げ銭を上部固定強調、`0`で無効)。弾幕URL生成(`Settings.svelte` の `withDanmaku()`)は弾幕に無関係なパラメータ(`max`/`ttl`/`font`/`bg`/`pos`/`icon`)を allowlist で除外する。
 - システム種別(`kind==='system'` 接続通知等)は配信画面に流さない(全テンプレで除外)。
 - **削除・BAN の反映(P6 3b)**: `/ws?modEvents=1`(`1` / `true` のみ opt-in。`0`・値なし・未指定は opt-out で購読もしない)のクライアントにだけ、同じソケットで chat 配列の後に `{"moderation":[ModerationEvent…]}` を 16ms tick 単位で送る(channel フィルタも適用)。opt-out の改造テンプレには一切届かない。
@@ -474,17 +563,57 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 ## 10. 設定永続化 (`config.rs`)
 
+### キャラクター別の読み上げ方式
+
+- `mascot.characters.<id>.ttsBackend` は固定 4 行のみ。`voicevox`、`bouyomi`、`assistantSeika`、`webSpeech` を受理する。欠落・null は継承。読込時は書き戻さず、次回保存・応答では継承キーを省く。既定と同じ明示値も保持する。旧版では未知キーとして無視され、再保存で消える。
+- 保存、プレビュー、取込、復元では `none` を含む不正値を固定パスで拒否し、入力値を出力しない。プレビューの解除は null、順序と競合は既存の epoch・seq・previewBarrier・baseRevision に従う。キャラ ON/OFF の即時保存では保存済みの enabled だけ変更する。
+
+### AssistantSeika の接続設定と資格情報
+
+- `tts.options.assistantSeikaPath` と `tts.options.voiceroid2Path` は各製品の実行ファイルの絶対パス。前後の空白を除き、欠落・空欄は製品ごとに手動起動。起動時に通常ファイルかつ拡張子 .exe であることを確認する。共通の接続設定と CID の間で編集し、全体保存後に反映する。プレビュー・接続確認・テストの引数には含めない。
+
+- `tts.options.assistantSeikaUrl` は新規作成時と設定画面の空欄入力で `http://localhost:7180`、既存ファイルの欠落・空欄で `http://127.0.0.1:7180`。明示ポート付きの HTTP で 127.0.0.1・[::1]・localhost だけを許可し、プロキシ・リダイレクト・圧縮を使わない。`assistantSeikaUsername` の既定は SeikaServerUser。
+- `assistantSeikaCid` は全体・ゆかり行・枠・リスナーで null なら継承、0 も有効な u32。ゆかりの VOICEVOX 話者と他行の CID は読込時に無視し、保存・取込・プレビューでは拒否する。`assistantSeikaEffects` は speed（正）、volume・pitch・intonation（非負）を任意指定する。新規時は `{"speed":0.85,"volume":1.2,"intonation":1.5}`、既存設定で欠落時は `{}`。パスワード・パス・CID は未設定。
+- Basic 認証のパスワードは credentials に保存する。main の revision 付き全体保存で別引数を渡す。省略・null は維持、空文字は解除。保存値は同じ正規 URL・ユーザー名にだけ使用し、接続先変更時は再入力または解除を求める。設定応答は秘密を除き main に設定有無を返す。プレビューに入力中の秘密を載せない。接続確認の明示入力はその試行だけで使用する。
+- 書き出しとバックアップでは接続先・ユーザー名・パスワードを除き、取込・復元では端末の組を維持する。復元先に設定ファイルがない場合は新規の接続先を使う。CID・効果・バックエンド・マスコット設定は移行対象。
+
+### 読み上げ音量の互換性と保存
+
+- `tts.options.masterVolume` は省略可能な 0〜1 の数値。読込時の欠落・null は未指定（表示 100%、倍率 1）で、読込時の書き戻しは行わず、未指定なら保存時にもキーを省く。旧バックエンド別の値は保存・インポート時に保持する。有限値は範囲内に丸め、UI と IPC は非数・非有限値を拒否する。
+- 両スライダーは入力ごとに同じ下書きと再生音量を即時更新し、他の TTS 欄が検証に失敗しても有効な音量を反映する。
+- 両スライダーともドラッグ終了（ドラッグ中のフォーカス喪失を含む）、または最後のキー入力から 250 ms 後に音量だけを自動保存する。ヘッダーはパネルを閉じた時にも確定する。main 専用の `set_tts_master_volume` は最新の保存済み設定の音量だけを書き、同値でも音量のプレビューを除去して変更 revision を記録する。確定待ち中は全体保存・破棄を、書込中は両スライダーもロックする。
+- 通知と書込応答の revision を基に `get_config` で同期し、他の未保存差分を重ね直す。epoch 変更時は旧予約を破棄する。音量だけの変更中・自動保存中は未保存バーを表示せず、他項目に未保存変更があれば従来どおり表示する。応答遅延時は保存結果を照会して重複書込を防ぎ、保存に失敗した場合はバーに「読み上げ音量は未保存です」と「音量のみ再試行」を表示する。「元に戻す」で未保存の音量とプレビューを破棄できる。
+
+### ライブ設定と保存の境界
+
+- `settingsForm.ts` がフォームと保存候補を変換し、`settingsDraft.svelte.ts` が保存済み設定との差分と未完成の入力を保持する。画面表示は即時更新し、Rust には 120 ms の待機（連続入力時は最大 300 ms）で送る。送信中は次の最新 1 件だけを保持する。
+- `config_preview.rs` は main からの `preview_config` と `clear_config_preview` を受ける。差分は毎回全置換し、`src/lib/previewFields.json` にある葉と許可した配列の列だけを検証する。未知キーや 2 MiB 超のパッチを拒否する。プレビューのエラーには固定コードと対象欄の識別子だけを返す。NG・強調や辞書の入力エラーでは、そのグループの直近の有効値を使い、他の変更は反映する。保存済み設定に重ねて正規化した有効設定をメモリに保持し、保存済み設定の watch、revision、ファイル、エクスポート、バックアップには反映しない。
+- 表示属性、通知・効果音、目標、タイマー、キーワード・歓迎演出、参加条件、OBS の表示、読み上げ・辞書、マスコットの動作、ローカル NG・強調、独立弾幕が対象。以後の判定・再生に適用する。元に戻しても既存のコメント、参加者、統計、実行中タイマーの開始時刻は維持する。マスコットの起動時表示は保存後の次回起動に使う。OBS の目標は /stats に反映し、既にコピーした URL の表示属性を変えるには URL を差し替える。
+- OBS 待受ポート、認証・接続設定、各種 overrides、ログ、バックアップ、X 投稿、履歴上限、棒読みちゃんの起動設定などは全体保存時に適用する。編集ではポート確保、再接続、外部アプリの起動を行わない。独立弾幕だけを変更した場合は config.json を書かない。全体保存後に弾幕の保存だけが失敗した場合は弾幕を未保存として再試行できる。
+- テーマ、マスコットの有効化、Live2D モデル、目標のアプリ内表示、OAuth 接続・切断は即時確定する。個別保存は保存済み正本にだけ変更を加え、同じ項目の編集を外して残りの差分を重ね直す。辞書の置換は同値でも対象に含む。全体インポート成功時、main の再生成時、アプリ終了時は編集を破棄する。
+- main のセッションを epoch、操作の順序を seq で識別する。全体保存では `previewBarrier` によって古いプレビューの再適用を防ぐ。従来の barrier 省略呼び出しも受け付ける。失敗時は編集を残す。応答が遅れた場合は `previewSync` の直近の処理結果を照会する。ロック取得順は config_write → config → preview → moderator。
+
+### マスコット設定
+
+- `mascot.characters` と `live2d.modelIds` は §6.2 の固定 4 キー。各行の `enabled=false`、`showOnStartup=false`、`alwaysOnTop=true`、`flipX=false`（省略・旧形式移行時も同じ。「設定を保存」でキャラ別の既定値を確定）、`voicevoxSpeakerId=null`（標準 ID）、モデルは null が既定。`mascot.repeatMode` は random（既定）/ avoidConsecutive、`mascot.reactionMode` は新規時 speakerOnly、欠落時 allVisible。`mascot.expressionsEnabled` は新規時 false、欠落時 true。実行時の表示・ピン・左右反転・履歴・再生状態は保存しない。
+- 両マップは独立に存在を判定し、空や部分指定でも存在すれば旧値を補わない。未知のキーは無視する。モデル ID は前後の空白を除き小文字のハイフン付き UUID に揃え、無効値・非文字列はその行だけ null。未登録 UUID も保持する。
+- `characters` 欠落時は旧 `mascot.character` の 1 行を ON にし、旧起動・最前面フラグを移す。off・未指定なら全員 OFF でフラグをずんだもんに移す。`modelIds` 欠落時の有効な旧 `live2d.modelId` は旧キャラ（off・未指定ならずんだもん）へ移す。旧キャラはこのいずれかの移行で必要な時だけ検証する。TTS 設定を保持し、読込時に書き戻さず、保存・返却・バックアップ・復元は正規形だけを出力する。
+- 既知のマップ・行はオブジェクト、フラグは真偽値、モードは定義済み文字列、`voicevoxSpeakerId` は u32 または null を要求する。移行で読む旧項目も同じ規則で検証し、不正な値は固定の項目パスを示して拒否する。起動時は退避成功後に不正なマスコット設定を含む元ファイルを取り除き、全体の既定値で開始する。退避失敗時は保存停止。
+- `commit_config` は正規化した同じ値をディスク・メモリ・watch に反映して revision を 1 進める。古い revision、形式エラー、保存失敗では実行状態を変えない。モデルの割当・解除は即時保存し、同一選択では更新しない。共有モデル削除は全参照を 1 回で解除してから削除し、参照なしなら revision は null。削除失敗時は確定済みの選択と警告を返す。設定画面は `applyCommit` でドラフトを追従させ、競合時は再読込を求める。
+
+### 設定ファイルと保存先
+
 - 保存先: Tauri の app config dir に `config.json`。
 - リスナー記録は同じディレクトリの `listeners.json` に保存する。各記録の `donation` は通貨コードからミリ単位の整数へのマップで、欄が無い旧データは空として読む。値が非整数、i64 の範囲外、または負の項目は読み込み時に捨て、有効な項目とほかのリスナー記録を保持する。実績の有効・無効にかかわらず、SuperChat / Bits / Gift の有限かつ正の金額を 1,000 倍して四捨五入し、通貨別に飽和加算する。件数の `SUBGIFT` と `route.uncounted` が付いた履歴などの再送は除外する。通貨キーは集計時点の保存済み `symbolOverrides` を優先し、該当する上書きが無ければ既定の正規化を使う。円の換算値は表示時だけ計算する。リセットは既存の flush で保存し、ストアの終了処理後は受け付けない。リスナー削除時は金額も消える。
 - ローカル API と Webhook は別の `integrations.json`(version 1、localApi.enabled 既定 false、webhooks 既定空)に保存。`AppConfig` / `update_config` / エクスポートには載せない。破損・非対応 version は `.corrupt-<時刻ms>` に退避。読み込みエラー(退避失敗を含む)時は保存禁止とし、変更系は FileWrite で拒否する。再起動後に正常に読み込めるまで元ファイルを保護する。同じディレクトリに create_new の一時ファイルを作成し、write → sync_all → rename で保存。
 - API トークンは OS 資格情報ストア(service `fast-comment`、key `local-api-token`)に `{token, createdAtMs}` として保存。無効化しても削除しない。
-- 内容: channels[], obs{port}, tts{backend, options}, moderation{ngWords[], ngUsers[], highlights[]}, ui{maxBuffer, notifySound, notifyVolume}, youtubeOverrides{apiKey?, clientVersion?, paths?}, credentials{youtubeApiKey?, ...}。
+- 内容: channels[], obs{port}, tts{enabled, backend, options}, moderation{ngWords[], ngUsers[], highlights[]}, ui{maxBuffer, notifySound, notifyVolume}, youtubeOverrides{apiKey?, clientVersion?, paths?}, credentials{youtubeApiKey?, ...}。
   - `credentials.youtubeApiKey`(空文字既定): 公式YouTube streamList用。空ならInnerTubeのみ。
   - `ui.notifySound`(bool 既定false) / `ui.notifyVolume`(f32 0.0〜1.0 既定0.5): キーワード通知の効果音設定。serde default でキー欠落の旧 config も後方互換。
   - `obs`: ポートに加え `maxRows` / `fontScalePct` / `ttlMs` / `bgOpacityPct` / `position` 等の見た目設定。範囲外値が入らないよう **Rust 側でも `normalize()` で clamp**(`maxRows` 1..=1000, `fontScalePct` 50..=200, `bgOpacityPct` 0..=100, `ttlMs` 500..=600000, `position`∈{top,bottom})。`normalize()` は config ロード時と `update_config` 適用時の両方で呼ぶ。上限定数は Rust 側に1箇所(`MAX_OBS_ROWS`)を置き UI/テンプレと値を揃える。
-  - `channels[].overrides{ttsEnabled?, ttsVoice?{voicevoxSpeaker?, bouyomiVoice?, webSpeechVoice?}}`: 枠ごとの読み上げの上書き(解決順は §6)。空なら JSON から省略し、旧 config も読める。`ttsEnabled` は `false`(この枠は読まない)だけ保存し、`true` は `normalize()` で捨てる(「全体に従う」と同じ)。`voicevoxSpeaker` は u32、`bouyomiVoice` は i16、`webSpeechVoice` は前後空白を除き 200 文字まで(空白と不可視文字だけなら無し)。全項目が無い `ttsVoice` は捨てる。ロード・`update_config`・`set_channel_overrides`・`add_channel` のどれも同じ `normalize()` を通す。
+  - `channels[].overrides{ttsEnabled?, ttsVoice?{assistantSeikaCid?, voicevoxSpeaker?, bouyomiVoice?, webSpeechVoice?}}`: 枠ごとの読み上げの上書き(解決順は §6)。空なら JSON から省略し、旧 config も読める。`ttsEnabled` は `false`(この枠は読まない)だけ保存し、`true` は `normalize()` で捨てる(「全体に従う」と同じ)。`voicevoxSpeaker` は u32、`bouyomiVoice` は i16、`webSpeechVoice` は前後空白を除き 200 文字まで(空白と不可視文字だけなら無し)。全項目が無い `ttsVoice` は捨てる。ロード・`update_config`・`set_channel_overrides`・`add_channel` のどれも同じ `normalize()` を通す。
   - `channels[].ownStream`(bool 既定false): 「自分の配信」の印(X 自動告知の対象)。旧 config は欠落で false。
-  - `xPost{enabled=false, mode="intent"|"api"="intent", intentOpen="button"|"auto"="button", combine=false, template, delaySecs=60, staleMinutes=15, cooldownMinutes=60, dailyLimit=5, callbackPort=47821}`: X 自動告知。`template` 既定は `{title}\n{url}\n{date} {time}`。全項目 serde default。`normalize_all()` で clamp(`delaySecs` 0..=600, `staleMinutes` 0..=180, `cooldownMinutes` 10..=1440, `dailyLimit` 1..=20、`mode` / `intentOpen` は不正値なら既定)。
+  - `xPost{enabled=false, mode="intent"|"api"="intent", intentOpen="button"|"auto"="button", combine=false, youtubeOrientation="horizontal"|"vertical"|"both"="horizontal", template, delaySecs=60, staleMinutes=15, cooldownMinutes=60, dailyLimit=5, callbackPort=47821}`: X 自動告知。`template` 既定は `{title}\n{url}\n{date} {time}`。全項目 serde default。`normalize_all()` で clamp(`delaySecs` 0..=600, `staleMinutes` 0..=180, `cooldownMinutes` 10..=1440, `dailyLimit` 1..=20、`mode` / `intentOpen` は不正値なら既定)。
   - `twitcasting{callbackPort=39822, mode="auto"|"unofficial"|"official"="auto"}`: ツイキャスのログイン待受ポート(§1.3)と取得経路(§4.5。チャンネルの Source を起動する時に読み、稼働中は反映しない)。serde default で旧 config.json も読める。`xPost.callbackPort` と同じく、設定画面と接続コマンドは 1024〜65535 の整数を受け付ける。設定ロードと `update_config` では 1024 未満を各サービスの既定値に戻す。設定画面のログイン(`connect_twitcasting`)が `credentials.twitcastingClientId` と一緒にこの値だけを保存し、待受と status の `callbackUrl` に使う。
   - `twitcastingOverrides{endpoints?, patterns?}`: ツイキャス非公式経路(§4.5)の上書き。両方とも文字列→文字列のマップで、全項目が既定値(未指定・空文字・前後空白のみは既定を使用)。値が既定(両マップが空)なら JSON から省略し、旧 config.json も読める。チャンネルの Source を起動する時に読む。 保存は他の項目と同じく全体保存(`update_config` の `baseRevision` 照合)とインポートだけで、`commit_config` を通って revision を進める。Source が書き戻すことはない。公式 API の送信先(Bearer を載せる先)は設定で変えられず、この上書きは非公式経路にだけ効く。
     - `endpoints`: `userPageBaseUrl`(既定 `https://twitcasting.tv/`、末尾に配信者 ID を連結)/ `eventPubsubUrl`(既定 `https://twitcasting.tv/eventpubsuburl.php`)/ `commentHistoryUrl`(既定 `https://twitcasting.tv/`、`<配信者 ID>/userajax.php` を連結)。
@@ -496,15 +625,15 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
   - 台帳 `<config_dir>/x-autopost-ledger.json`(§13)。
 - 起動時ロード、変更時保存。`config.json` をアプリ設定の正本とする。読込時は JSON の末尾まで検証する。設定の型エラーは固定の項目名で示し、入力値や任意のマップキーをログ・画面に出さない。インポート後は Rust の正規化済み設定をフォームに反映する。ブラウザでは外観設定を反映できる。
 - 全体保存（インポートを含む）では、X とツイキャスそれぞれの接続コマンドの待機中に、そのサービスの ClientID と待受ポートを現在の値のまま保存する。保持した項目は `protectedOAuth` で返す。UI は応答の正規化済み設定全体でフォームを置き換えるので、保持した値がそのまま入る。接続コマンドに無効なポートを渡した時のエラーは入力値を含まない。
-- 設定の revision: Rust は `AppState.config_revision`(u64、プロセス内で単調増加、永続化しない)を持つ。設定の保存は `config::commit_config` だけが行い、設定のロック内でディスク保存に成功した時だけメモリ・watch と一緒に revision を 1 進める。`get_config` は `{ config, revision }` を返す。既知の制限: `AppConfig::save` は受け入れテストが使うため公開のままで、クレート内の迂回保存は lib.rs のソース検査テスト(`src` 全体の `config_tx.send*`・`AppConfig::save(`・設定ディレクトリを渡す `.save(`)で防ぐ。
+- 設定の revision: Rust は `AppState.config_revision`(u64、プロセス内で単調増加、永続化しない)を持つ。設定の保存は `config::commit_config` だけが行い、設定のロック内でディスク保存に成功した時だけメモリ・watch と一緒に revision を 1 進める。`get_config` は `{ config, revision, previewSync? }`（config は保存済み正本） を返す。既知の制限: `AppConfig::save` は受け入れテストが使うため公開のままで、クレート内の迂回保存は lib.rs のソース検査テスト(`src` 全体の `config_tx.send*`・`AppConfig::save(`・設定ディレクトリを渡す `.save(`)で防ぐ。
 - 書込 IPC は保存後の `revision`(保存しなかった時は null)と、書いた部分の正規化済みの値を返す。`update_config` / `import_config` → `{ warnings, protectedOAuth, revision, config }`(正規化後の設定全体)、`set_goals_show_in_app` → `{ revision, showInApp }`、`set_moderation` → `{ revision, moderation }`、`append_moderation_value` → `{ revision, value, moderation }`、`add_channel` / `remove_channel` / `set_channel_own_stream` / `set_channel_overrides` → `{ revision, channels }`。保存が応答より前に起きる `connect_twitcasting` / `connect_x_post`(`{ revision, clientId, callbackPort }`)、`connect_youtube_oauth`(`{ revision, youtubeOauthClientId }`、ClientID が変わった時だけ保存)、`disconnect_x_post`(API モードを戻した時 `{ revision, xPost: { mode } }`)は引数 `onConfigSaved` の Channel で送る。
 - 枠の上書きの保存: `set_channel_overrides(key, overrides, baseRevision)` は基準 revision が必須で、現在の revision と違えば保存せず上の固定文言で拒否する(`commit_channel_overrides`)。該当する枠が無ければ「チャンネルが見つかりません」。実行中の Source は止めず、読み上げ OFF なら未読み上げ分を捨てる。エラー文に入力値を出さない。
 - `add_channel` の `replaces`(key 1 件または配列): 該当行をすべて外して新しい行を 1 回の保存で入れる(原子的。1 件でも見つからなければ何も変えない)。X・ニコニコの行置き換えでは、新しい行の `overrides` が空なら置き換え前の行のものを引き継ぐ(`ownStream` は引き継がない)。
 - 起動時に `config.json` を読めない時は、元ファイルを `config.json.broken-<unix ms>`(既存なら `-1`、`-2`…。既存の退避は上書きしない)へ複製して既定値で続行する(`load_or_preserve`)。退避にも失敗したら保存を停止し、保存系の IPC は固定文(`CONFIG_SAVE_BLOCKED_ERROR`)で拒否して元ファイルを守る。
-- 全体保存の楽観的排他: 設定画面の「設定を保存」は `update_config(newConfig, baseRevision)` を送る。`update_config` は `newConfig` を JSON 値で受け、型変換を含む他の検証(API モードの接続確認など)より先に `baseRevision` を照合し、現在の revision と違えば保存せず固定文言「設定が別の操作で変更されました。読み直してから保存してください」で拒否する。設定全体のインポート(`import_config`、§8.1)は意図的な上書きなので `baseRevision` を取らない(ログイン中の OAuth 項目の保持は上記のとおり)。部分更新の IPC は最新設定へのパッチなので `baseRevision` を取らない。
-- 画面(設定画面・コメント画面)が基準 revision を進めるのは (a) `get_config` の応答でフォーム/状態を丸ごと置き換えた時、(b) 自分が呼んだ書込 IPC の応答の revision が基準 + 1 ちょうどの時(書いた部分を応答の正規化済みの値で反映する。全体保存では応答の設定全体でフォームを置き換える)だけ。それ以外(基準 + 2 以上、応答待ちの間に別の書込があった)は再読込を求める。基準は単調増加で、応答(`get_config`・書込の応答・Channel)の revision が基準以下なら何も反映しない(全体読込で基準と同じ revision を読めた時は再読込要求だけ下ろす)。部分読込が基準より新しい設定を返したら、その項目を表示に反映して再読込を求める。自分の書込・再読込の間は、それが書き換える欄を無効にし、全体保存中はフォーム全体を無効にする。接続系コマンドの `onConfigSaved` は、そのコマンドが settle した後に届いたら反映せず、基準より新しければ再読込を求める。ログインが失敗・取消で終わった時は ClientID 欄を保存済みの値に戻す(全体保存は ClientID 欄の未保存の入力値を使わず、保存済みの ID を送る。待受ポートは全体保存で送るので入力値を残す)。他の画面の書込は設定画面へ知らせず、古いフォームの保存は Rust の拒否に任せる。拒否されたら「設定を読み直してください」と再読込ボタンを出し、設定全体の再読込に成功するまで通常保存を止める。
+- 全体保存の楽観的排他: 設定画面の「設定を保存」は `update_config(newConfig, baseRevision, previewBarrier)` を送る。`update_config` は `newConfig` を JSON 値で受け、型変換を含む他の検証(API モードの接続確認など)より先に `baseRevision` を照合し、現在の revision と違えば保存せず固定文言「設定が別の操作で変更されました。読み直してから保存してください」で拒否する。設定全体のインポート(`import_config`、§8.1)は意図的な上書きなので `baseRevision` を取らない(ログイン中の OAuth 項目の保持は上記のとおり)。部分更新の IPC は最新設定へのパッチなので `baseRevision` を取らない。
+- 画面(設定画面・コメント画面)が基準 revision を進めるのは (a) `get_config` の応答で保存済みの基準を更新し、残った編集を重ね直した時、(b) 自分が呼んだ書込 IPC の応答の revision が基準 + 1 ちょうどの時(書いた部分を応答の正規化済みの値で反映する。全体保存では応答の設定全体でフォームを置き換える)だけ。それ以外(基準 + 2 以上、応答待ちの間に別の書込があった)は再読込を求める。基準は単調増加で、応答(`get_config`・書込の応答・Channel)の revision が基準以下なら何も反映しない(全体読込で基準と同じ revision を読めた時は再読込要求だけ下ろす)。部分読込が基準より新しい設定を返したら、その項目を表示に反映して再読込を求める。自分の書込・再読込の間は、それが書き換える欄を無効にし、全体保存中はフォーム全体を無効にする。接続系コマンドの `onConfigSaved` は、そのコマンドが settle した後に届いたら反映せず、基準より新しければ再読込を求める。ログインが失敗・取消で終わった時は ClientID 欄を保存済みの値に戻す(全体保存は ClientID 欄の未保存の入力値を使わず、保存済みの ID を送る。待受ポートは全体保存で送るので入力値を残す)。他の画面の書込は main 向けの `config-revision-changed` でも知らせる。古い基準での保存は Rust が拒否する。拒否されたら「設定を読み直してください」と再読込ボタンを出し、設定全体の再読込に成功するまで通常保存を止める。
 - ログイン終了後、手動の「設定を再読み込み」、モデレーション規則の取込後、設定全体のインポート後は、共通の関数で保存済み設定を読み直す。10 秒で打ち切る。応答の revision が基準以下なら反映しない(下記)。読込中は対象の入力欄と通常保存を無効にする。ログインの ClientID・待受ポート欄と通常保存はログイン開始時から無効にする。ツイキャスと X のログイン取消は設定のインポートや再読込中も操作できる。
-- 読込成功時は対象項目だけをフォームに反映する。ログイン後は該当サービスの ClientID と待受ポート、規則取込後は `moderation`、手動再読込と設定全体のインポート後は設定全体を反映する。失敗・期限切れ時は入力欄を解放し、設定全体の再読込に成功するまで全体保存を止める。設定画面の破棄後に完了した読込では何もしない。
+- 読込成功時は対象項目だけをフォームに反映する。ログイン後は該当サービスの ClientID と待受ポート、規則取込後は `moderation`、手動再読込は競合のない編集を維持し、設定全体のインポート後は全体を置き換える。失敗・期限切れ時は入力欄を解放し、設定全体の再読込に成功するまで全体保存を止める。設定画面の破棄後に完了した読込では何もしない。
 - コメント画面は読んだ設定の revision を持ち、インポートなどで新しい revision を知ったら設定を読み直す。読み直すまで「コメビュに表示」を無効にする。読込に失敗したら(Tauri の外で読めない時を含む)1・2・4 秒あけて再試行し、それでも失敗したら止めて「設定を読み直してください」を出す。全体読込の成功、設定画面からの反映、新しい revision を知った時に再試行の回数を戻す。
 - 接続と取消には UI が発行した試行 ID を渡す。設定画面を閉じると進行中の試行を取り消す。取消は対応する試行だけに効く。進行中の試行は重複開始を拒否する。開始前に取り消した試行と終了済みの試行は、サービスごとに直近 32 件を保持し、その間の再利用を拒否する。
 - 目標設定の「OBSテンプレート」は `goals.template`(既定 `goals`)に保存し、目標の OBS 用 URL の `template=` に載せる。選べるのは内蔵の `goals` / `goals-neon` / `goals-retro` と `custom:<name>`。それ以外の値は UI の正規化で `goals` に戻す。選んでいたカスタムが一覧に無い時(削除済みなど)は、一覧の取得に成功した時点で `goals` に戻す(取得前・失敗時は値を保つ)。スキン選択は `goals-neon` / `goals-retro` の時は無効にする。
@@ -513,6 +642,8 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 - **localStorage 併用**: 一部のUI/ウィンドウ局所設定は各ウィンドウの `localStorage` に保持する(`config.json` には載せない)。現状: 弾幕表示設定(`fc.danmaku`)、テーマ、最前面ピン状態、コマンドパレット履歴 等。これらはウィンドウローカルかつ低リスクなため意図的に localStorage 側に置いている。
 
 ### 10.1 自動バックアップと復元 (`backup.rs`)
+
+- §8.1 と同じ割当と固定語彙を保存する。zip からも棒読みちゃん・AssistantSeika・VOICEROID2 の起動パスと Seika の接続先・ユーザー名・パスワードを除く。復元後は端末に残した接続情報と復元済み割当で通常の起動判定を行う。
 
 - `config.json` の `backup { enabled, keep }` で制御する。既定は有効・10 世代。世代数は Rust 側で 1〜50 に丸める。最新が 20 時間以上前か初回なら起動時に作成し、稼働中は 24 時間ごとに作成する。前回と全データの SHA-256 が同じ場合は省略する。作成時にも復元時と同じ型で各ストアを検証し、読めないストアがあれば作成を失敗にして世代を整理しない(理由をバックアップ欄に出す)。起動時の復元に失敗した起動では、復元元を残して再試行できるよう、自動作成と世代の整理をしない(手動作成はできるが整理しない)。復元を準備してから適用するまでの間は世代を整理しない。復元に失敗した世代(`restore-failed-<ms>/` の `SOURCE` に復元元の名前を記録)とその復元元 zip は、次に復元が成功した起動まで整理の対象から外す。作成中は効果音のロックを持ち、効果音の追加・削除と重なっても索引と本体がずれた写しを作らない。設定画面から手動作成、一覧、フォルダを開く操作ができる。
 - 保存先は `<app_config_dir>/backups/auto/fc-backup-<UTC ミリ秒>.zip`。世代の順序は名前の時刻で判定し、この名前の通常ファイルだけを整理する。zip は一時ファイルを同期してから rename で公開する。
@@ -523,6 +654,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
   - `credentials` 全体と OS の資格情報。
   - `xOverrides.bearerToken` と `youtubeOverrides.apiKey`。
   - `xOverrides.endpoints` 全体（`guestActivateUrl`、`broadcastShowUrl`、`liveChatUrl`、`userQueryUrl`、`userByScreenNameUrl`、`avatarContentUrl`）。
+  - AssistantSeika・VOICEROID2 の起動パス（空欄・欠落も維持）。
   - 棒読みちゃん自動起動の `tts.options.bouyomiPath` と `tts.options.bouyomiLaunchElevated`。
   - OAuth の redirect URI に使う `xPost.callbackPort` と `twitcasting.callbackPort`(今の Client ID に登録したポートと揃える)。
   - URL の欄 `tts.options.voicevoxUrl`、`niconicoOverrides.endpoints`、`twitcastingOverrides.endpoints`(zip ではユーザー情報を消しているため)。
@@ -570,17 +702,19 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 判定・台帳・テンプレート・猶予・取消は両モード共通。
 
 - **きっかけ**: 「自分の配信」の印(`channels[].ownStream`)が付いた YouTube のチャンネル指定行(`@ハンドル` / `UC…`)・Twitch 行・ニコ生行の `LiveEvent::Started`(§3.1)。YouTube の videoId 直接指定行と X 行は対象外。印と `xPost.enabled` の両方が要る。
+- **YouTube 同時配信の投稿対象**(`xPost.youtubeOrientation`、保存時に反映): `horizontal`(既定、欠落・未知値・型違いも同じ)は横長と向き不明、`vertical` は縦型のみ、`both` は全枠。対象外の枠は台帳に残さず、コメント受信には影響しない。
+  - `both` では同じチャンネルの別 videoId で、横長(向き不明を含む)と縦型の開始時刻の差が 5 分以内なら、そのペア間のクールダウンを免除する。開始時刻が欠ける場合は前回告知から 5 分以内とする。向きの記録がない旧台帳には通常の制限を適用する。猶予中の `combine`、同じ ID の重複防止と 24 時間上限は従来どおり。
 - **駆動**: `spawn_autopost` が `LiveEvent`・UI 操作・設定変更を受け、純粋な状態機械 `Coordinator` に渡す。I/O(台帳保存・ブラウザ起動)は返された `Action` を順に実行する側で行い、台帳保存が先、`OpenIntent` が後。保存に失敗したら開かない。
 - **判定順**(上から): 無効・印なし → 無視(台帳に書かない) / 台帳に同じ `platform:streamId` → 無視 / 同じ配信が猶予中 → 無視 / 鮮度(開始時刻が `staleMinutes` を超過 → `skipped(stale)`。`staleMinutes=0` はこの実行中に未配信(`Ended`)を観測した配信だけ通す、開始時刻不明で未配信を観測していない → `skipped(unknownStart)`) / 直近の告知から `cooldownMinutes` 以内 → `skipped(cooldown)`(Twitch の回線断で配信 ID が変わっても再告知しない) / 過去 24 時間の告知が `dailyLimit` 以上 → `skipped(dailyLimit)`。通れば `delaySecs` 後に発火する告知を作る。猶予中は同時配信を 1 件にまとめる(`combine=true`。`false` なら配信ごと)。猶予中に `Ended` が来た配信は告知から外し、台帳には書かない。
 - **開き方**(`xPost.intentOpen`): `button`(既定)はバナーの「告知を投稿」(`approve_x_autopost`)で開く。`auto` は猶予後に自動で開く。承認・取消はバナーに出ている告知の `id`(`AutopostStatus.id`)を付けて送り、先頭の告知と一致しない時は無視する(二度押しが次の告知に当たらない)。どちらも猶予中・承認待ちはバナーの取消(`cancel_x_autopost`)で止められ、取消は `cancelled` として台帳に残り同じ配信を再告知しない。承認待ちには期限があり、過ぎると `skipped(expired)`。
 - **開く URL**: `https://x.com/intent/post?text=<描画済み文面を URL エンコード>` を既定ブラウザで開く(既存の `open_url`)。投稿されたかは分からないので台帳の状態は `opened`。
-- **台帳**(at-most-once): `<config_dir>/x-autopost-ledger.json`、`{ version, entries:[{ key, platform, streamId, channel, state, atMs, text?, reason? }] }`、新しい順に 200 件。一時ファイル → fsync → rename で保存。壊れていたら `.corrupt-<時刻>` に退避し、その起動中は自動告知を止めて通知する(状態 `failed` / reason `ledgerFailed`)。`posting` のまま残っていたものは起動時に `uncertain` 扱いで、自動では再実行しない。
+- **台帳**(at-most-once): `<config_dir>/x-autopost-ledger.json`、`{ version, entries:[{ key, platform, streamId, channel, orientation?, startedAtMs?, state, atMs, text?, reason? }] }`、新しい順に 200 件。一時ファイル → fsync → rename で保存。壊れていたら `.corrupt-<時刻>` に退避し、その起動中は自動告知を止めて通知する(状態 `failed` / reason `ledgerFailed`)。`posting` のまま残っていたものは起動時に `uncertain` 扱いで、自動では再実行しない。
 - **文面テンプレート**(`xPost.template`、既定 `{title}\n{url}\n{date} {time}`): 変数 `{title}`(先頭配信のタイトル。YouTube > Twitch > ニコ生)、`{url}`(含む全配信の URL を 1 行ずつ)、`{platform}`(` / ` 連結)、`{date}`(`YYYY/MM/DD`)、`{time}`(`HH:MM`)。空行は詰め、未知の `{…}` は残して警告。`{url}` の無いテンプレートは `MissingUrl` で拒否。タイトルは制御文字・改行を空白に、`@` を `＠` に、`$`+英字を `＄` に置換(ハッシュタグは残す)。直近の台帳の文面と完全一致したら末尾に ` {time}` を足し、それでも一致すれば `Duplicate` で開かない。
 - **280 字**: 重み付きで数える(U+0000–U+10FF などは 1、日本語・絵文字は 2、`http(s)://` の語は 23)。絵文字の合成列は符号位置ごとに数える安全側の近似。超過時に縮めるのは `{title}` だけ(末尾 `…`)。固定部分と URL だけで超えるなら `TooLong` で開かない。数えるのは Rust のみで、UI は `preview_x_post` の結果(`{ text, weightedLen, warnings }`)を表示するだけ。
 - **UI**:
   - 登録チャンネル一覧(`ChannelAdd.svelte`)の各行に「告知」トグル。対象外の行は無効化して理由を title に出す。押すと `set_channel_own_stream` が印だけを保存する(Source は再起動しない)。Twitch 行で Client ID が未設定の時は警告色にして、配信検知が動かず告知されない旨を出す。
   - 告知バナー(`XAutopostBanner.svelte`、メイン画面ヘッダー直下): 猶予中は残り秒と取消、承認待ちは「告知を投稿」と取消(失効までの秒数つき)、`opened` は投稿画面を開いた旨、`failed` / `uncertain` は理由と再試行(`retry_x_autopost`。`canRetry` が true の時だけ出す。ブラウザを開けなかった時は `failed(openFailed)` で台帳も `failed`、テンプレート起因の失敗は再試行で描画し直す)、`skipped` は理由を数秒表示。状態は起動時に `get_x_autopost_status`、以後イベント `x-autopost-status`(状態が変わった時だけ emit)。
-  - 設定「X への配信開始告知」(`XPostSettings.svelte`): 有効化、`intentOpen`、`combine`、テンプレート編集と変数の挿入、プレビューと文字数(n/280)、猶予秒・取りこぼし許容分・クールダウン分・1 日の上限。保存は設定画面の保存ボタン。
+  - 設定「X への配信開始告知」(`XPostSettings.svelte`): 有効化、`intentOpen`、`youtubeOrientation`、`combine`、テンプレート編集と変数の挿入、プレビューと文字数(n/280)、猶予秒・取りこぼし許容分・クールダウン分・1 日の上限。保存は設定画面の保存ボタン。
 - **状態**(`x-autopost-status` の `state`): `idle` / `pending`(猶予中) / `awaitingApproval` / `posting` / `opened` / `posted` / `failed` / `uncertain` / `cancelled` / `skipped`。`skipped` / `failed` / `cancelled` は `reason`(`stale` / `unknownStart` / `cooldown` / `dailyLimit` / `notConnected` / `expired` / `ledgerFailed` / `Duplicate` / `TooLong` など)を伴う。
 - **注意**: 毎回同じ文面は X の規約に触れうるので、テンプレートにタイトルか日時を入れる。「実質同一」の判断は X 側にあり、この機能は技術的な完全一致を避けるだけ。X の `xAuthToken` cookie は告知に使わない。
 
@@ -676,7 +810,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 ## 18. 種別ごとの効果音 (`sound_effects.rs`・`sounds.rs`)
 
-- **責務**: 判定と間引きは Rust、UI は鳴らすだけ。既存のハイライト通知音(`ui.notifySound`、880Hz のビープ)はそのまま残す。
+- **責務**: 判定と間引きは Rust、UI は鳴らすだけ。既存のハイライト通知音(`ui.notifySound`、880Hz のビープ)はそのまま残す。§10 のライブ設定を新着の判定と再生音量に反映する。編集や破棄で間引きの起点はリセットしない。
 - **設定**: `config.json` の `soundEffects`(既定は無効)。`enabled` / `volume`(0〜1、既定 0.6)/ `minIntervalMs`(0〜5000、既定 300)と、種別ごとの規則 `superChat` / `bits` / `gift` / `membership` / `firstComment`(各 `enabled`・`sound`・`minJpy`)。`minJpy` は投げ銭系の 3 つだけが見る(円、既定 0、上限 1000 万)。`sound` は `builtin:<chime|bell|pop|coin>` か `custom:<uuid>`。旧 config.json に無くても既定値で読め、型違い・不正な `sound` は項目単位で既定値に落とし、範囲外の数値は上限・下限に丸める(読み込みは寛容)。
 - **判定** (`select_sound`、1 件に鳴る音は 1 つ): 投げ銭(SuperChat / Bits / Gift)> メンバー > 初コメ(`listener.isFirstEver`)。上位の規則が OFF か金額未満なら次の候補へ落とす。鳴らさない物: 全体 OFF、System、`injected_test`、`route.uncounted`(履歴・バックフィル・ギフトコンボ更新)、モデレーションで非表示になった物(パイプラインが判定前に落とす)、枠の `soundEnabled === false`。
 - **金額**: 実績のレート表と記号の上書き(`achievements/currency.rs`)で円に換算し、`>= minJpy` で鳴らす(ちょうど閾値は鳴る)。レート表に無い通貨など円に換算できない時は、`minJpy` が 0 なら鳴らし、0 より大きければ鳴らさない。**Bits** は通貨 `BITS` で、レート表に `BITS` を足していない限り換算できないので、その場合は `minJpy` の判定対象外(常に鳴る)。足してあれば他と同じく換算して比べる。

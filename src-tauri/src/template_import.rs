@@ -119,7 +119,7 @@ fn is_os_junk(components: &[String]) -> bool {
         .any(|junk| name.eq_ignore_ascii_case(junk))
 }
 
-fn check_entry_kind(entry: &zip::read::ZipFile<'_, impl Read>, name: &str) -> Result<(), String> {
+pub(crate) fn check_entry_kind(entry: &zip::read::ZipFile<'_, impl Read>, name: &str) -> Result<(), String> {
     if entry.is_symlink() {
         return Err(format!(
             "zip 内にシンボリックリンクが含まれています（{name}）"

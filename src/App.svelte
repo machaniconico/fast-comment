@@ -67,10 +67,48 @@
   let startupLaunchNeedsApproval = $state<boolean | null>(null);
   let unlistenTtsNotice: (() => void) | null = null;
   let unlistenTtsQueueState: (() => void) | null = null;
-  let config: AppConfig | null = $state(null);
+  import { draft } from './lib/settingsDraft.svelte';
+  const config = $derived(draft.effective);
+  const draftBarBusy = $derived(draft.volumeSaving ? '' : draft.busy);
+  const showDraftReload = $derived(configSync.reloadRequired && ui.activeTab !== 'settings' && !ui.toolSettingsView);
+  let stopRevision: (() => void) | undefined;
+  let bar: HTMLDivElement;
+  async function actOnDraft(save: boolean) {
+    const focused = bar.contains(document.activeElement);
+    if (save) await draft.saveDraft();
+    else await draft.discardDraft();
+    await tick();
+    if (focused && !draft.canRevert && document.activeElement === document.body) {
+      document.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"], header button.active')?.focus();
+    }
+  }
   let restoreFailure = $state<RestoreFailureNotice | null>(null);
   let ttsNotice = $state<TtsNotice | null>(null);
   let ttsNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let volumeOpen = $state(false);
+  let volumeMenu: HTMLDivElement;
+  let volumeButton: HTMLButtonElement;
+  let volumeSlider = $state<HTMLInputElement>();
+  let draggingVolume = false;
+
+  function finishVolumeDrag() {
+    if (!draggingVolume) return;
+    draggingVolume = false;
+    if (draft.volumePendingFrom === 'header') void draft.commitVolume();
+  }
+
+  function closeVolume() {
+    volumeOpen = draggingVolume = false;
+    if (draft.volumePendingFrom === 'header') void draft.commitVolume();
+  }
+
+  async function toggleVolume() {
+    if (volumeOpen) return closeVolume();
+    volumeOpen = true;
+    await tick();
+    volumeSlider?.focus();
+  }
+
   let toolsOpen = $state(false);
   let toolsMenuEl: HTMLDivElement | null = null;
   let searchInputEl: HTMLInputElement | null = $state(null);
@@ -167,7 +205,7 @@
   }
 
   function isTtsConfigured(cfg: AppConfig | null): boolean {
-    return cfg?.tts?.backend !== undefined && cfg.tts.backend !== 'none';
+    return cfg?.tts?.backend !== undefined && cfg.tts.backend !== 'none' && cfg.tts.enabled !== false;
   }
 
   const showDonationPanel = $derived(isDonationPanelEnabled(config));
@@ -176,6 +214,7 @@
   const showEffects = $derived(isEffectsEnabled(config));
   const showWelcome = $derived(isWelcomeEnabled(config));
   const ttsConfigured = $derived(isTtsConfigured(config));
+  const ttsReadingState = $derived(!ttsConfigured ? '未設定' : ttsPaused ? 'OFF' : 'ON');
   const standaloneOpen = $derived(
     ui.showDashboard || ui.showRaffle || ui.showTimer || ui.showPoll || ui.toolSettingsView !== null
   );
@@ -207,6 +246,9 @@
       if (!destroyed) restoreFailure = notice;
     }).catch(() => console.warn('[backup] startup notice load failed'));
     if (isTauri()) {
+      void listen<{revision:number}>('config-revision-changed', ({payload}) => {
+        if (payload.revision > configSync.revision) configSync.revision = payload.revision;
+      }).then(fn => { if (destroyed) fn(); else stopRevision = fn; });
       void listen<string>('poll-error', ({ payload }) => ui.showToast(payload, 'error'))
         .then((unlisten) => {
           if (destroyed) unlisten();
@@ -257,10 +299,12 @@
 
   onDestroy(() => {
     destroyed = true;
+    draft.resetVolume();
     theme.destroy();
     window.removeEventListener('click', onWindowClick);
     window.removeEventListener('keydown', onWindowKey);
     unlisten?.();
+    stopRevision?.();
     unlistenTtsNotice?.();
     unlistenPollError?.();
     unlistenStartupLaunchFailure?.();
@@ -292,6 +336,11 @@
     // focus behind it. The dialog handles its own Esc/Tab.
     if (moderation.confirm) return;
     if (e.key === 'Escape') {
+      if (volumeOpen) {
+        closeVolume();
+        volumeButton.focus();
+        return;
+      }
       if (filterOpen) {
         filterOpen = false;
         return;
@@ -343,6 +392,7 @@
 
   function onWindowClick(e: MouseEvent) {
     const target = e.target;
+    if (volumeOpen && !(target instanceof Node && volumeMenu.contains(target))) closeVolume();
     if (filterOpen && !(target instanceof Node && filterMenuEl?.contains(target))) {
       filterOpen = false;
     }
@@ -353,6 +403,7 @@
 
   function toggleToolsMenu(e: MouseEvent) {
     e.stopPropagation();
+    if (volumeOpen) closeVolume();
     toolsOpen = !toolsOpen;
   }
 
@@ -467,8 +518,9 @@
       const loaded = await getConfigSnapshot();
       // Tauri の外などで読めなかった時も失敗として扱い、再試行の上限に乗せる。
       if (!loaded) throw new Error('config is unavailable');
+      if (loaded.revision < configSync.revision) throw new Error('stale config read');
       if (loaded.revision > configRevision) {
-        config = loaded.config;
+        draft.receive(loaded);
         configRevision = loaded.revision;
         if (loaded.revision > configSync.revision) configSync.revision = loaded.revision;
       }
@@ -497,7 +549,7 @@
   });
 
   $effect(() => {
-    if (configStale && !configLoading && !configRetryWait) void loadConfig();
+    if (configStale && !draft.busy && !configLoading && !configRetryWait) void loadConfig();
   });
 
   async function watchStartupLaunchStatus() {
@@ -549,7 +601,7 @@
   function onSettingsSaved(nextConfig: AppConfig, revision: number) {
     resetConfigRetry();
     if (revision <= configRevision) return;
-    config = structuredClone($state.snapshot(nextConfig));
+    draft.receive({config: $state.snapshot(nextConfig), revision});
     configRevision = revision;
   }
 
@@ -565,7 +617,11 @@
       // 基準 + 1 ちょうどなら自分の保存だけなので反映する。それ以外は読み直す。
       if (commit?.revision != null) {
         if (config && commit.revision === configRevision + 1) {
-          config.goals.showInApp = commit.showInApp;
+          const saved = draft.saved!;
+          draft.receive(
+            { revision: commit.revision, config: { ...saved, goals: { ...saved.goals, showInApp: commit.showInApp } } },
+            { partial: true },
+          );
           configRevision = commit.revision;
         }
         if (commit.revision > configSync.revision) configSync.revision = commit.revision;
@@ -673,149 +729,209 @@
     </div>
   {/if}
 
-  <!-- ── Header ── -->
-  <header class="app-header">
-    <div class="header-left">
-      <span class="msg-count">{store.totalCount}</span>
-      {#if store.allMessages.length > 0}
-        <Sparkline />
+  <div class="app-header-region">
+    <!-- ── Header ── -->
+    <header class="app-header">
+      <div class="header-left">
+        <span class="msg-count">{store.totalCount}</span>
+        {#if store.allMessages.length > 0}
+          <Sparkline />
+        {/if}
+      </div>
+
+      <div class="header-actions">
+        <div class="volume-menu" bind:this={volumeMenu}>
+          <button type="button" class="tts-toggle-btn"
+            class:enabled={ttsConfigured && !ttsPaused} class:muted={ttsPaused}
+            title={`読み上げ ${ttsReadingState}（音量 ${draft.volumePercent}）`} aria-label="読み上げ設定"
+            aria-expanded={volumeOpen} aria-controls="tts-volume-panel" aria-haspopup="dialog"
+            bind:this={volumeButton} disabled={!draft.saved} onclick={toggleVolume}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 9v6h4l5 4V5L8 9H4Z" />
+              {#if ttsConfigured && !ttsPaused && draft.masterVolume > 0}
+                <path class="speaker-waves" d="M16 9.5a4 4 0 0 1 0 5M18.5 7a7.5 7.5 0 0 1 0 10" />
+              {:else}
+                <path class="speaker-slash" d="m16 15 6-6" />
+              {/if}
+            </svg>
+          </button>
+          {#if volumeOpen}
+            <div class="tools-dropdown volume-panel" id="tts-volume-panel" role="dialog" aria-label="読み上げ設定">
+              <div class="tts-reading-row">
+                <span>読み上げ</span>
+                <button type="button" class="tts-reading-btn" aria-label="読み上げ"
+                  aria-pressed={ttsConfigured && !ttsPaused} disabled={!ttsConfigured || ttsToggleBusy}
+                  onclick={toggleTtsReading}>{ttsReadingState}</button>
+              </div>
+              <div class="volume-caption">
+                <label for="header-tts-volume">読み上げ音量</label>
+                <span>{draft.volumePercent}</span>
+              </div>
+              <input id="header-tts-volume" type="range" min="0" max="1" step="0.01"
+                bind:this={volumeSlider} value={draft.masterVolume} aria-valuetext={draft.volumePercent}
+                aria-disabled={draft.volumeLocked}
+                onpointerdown={(e) => {
+                  if (!draft.volumeLocked && e.button === 0) {
+                    draggingVolume = true;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  }
+                }}
+                onpointerup={finishVolumeDrag} onlostpointercapture={finishVolumeDrag} onblur={finishVolumeDrag}
+                oninput={(e) => {
+                  if (draft.volumeLocked) e.currentTarget.valueAsNumber = draft.masterVolume;
+                  else draft.editVolume(e.currentTarget.valueAsNumber, 'header', draggingVolume);
+                }} />
+            </div>
+          {/if}
+        </div>
+        <button
+          class="window-pin-btn"
+          class:active={ui.alwaysOnTop}
+          title={ui.alwaysOnTop ? '常に最前面を解除' : '常に最前面'}
+          aria-label={ui.alwaysOnTop ? '常に最前面を解除' : '常に最前面'}
+          aria-pressed={ui.alwaysOnTop}
+          onclick={toggleAlwaysOnTop}
+        >📌</button>
+        <!-- Tab switcher -->
+        <div class="tabs tabs-primary" role="tablist" aria-label="メイン表示">
+          <button
+            role="tab"
+            class="tab-btn"
+            class:active={ui.activeTab === 'comments' && !standaloneOpen}
+            aria-selected={ui.activeTab === 'comments' && !standaloneOpen}
+            onclick={() => ui.setTab('comments')}
+          >コメント</button>
+          {#if showDonationPanel}
+            <button
+              role="tab"
+              class="tab-btn"
+              class:active={ui.activeTab === 'donations' && !standaloneOpen}
+              aria-selected={ui.activeTab === 'donations' && !standaloneOpen}
+              onclick={() => ui.setTab('donations')}
+            >投げ銭</button>
+          {/if}
+          {#if showFirstCommentPanel}
+            <button
+              role="tab"
+              class="tab-btn"
+              class:active={ui.activeTab === 'firstComments' && !standaloneOpen}
+              aria-selected={ui.activeTab === 'firstComments' && !standaloneOpen}
+              onclick={() => ui.setTab('firstComments')}
+            >初見</button>
+          {/if}
+        </div>
+        <div class="tools-menu" bind:this={toolsMenuEl}>
+          <button
+            class="tab-btn tools-trigger"
+            class:active={standaloneOpen || ui.activeTab === 'participation'}
+            aria-haspopup="menu"
+            aria-expanded={toolsOpen}
+            onclick={toggleToolsMenu}
+          >ツール ▾</button>
+          {#if toolsOpen}
+            <div class="tools-dropdown" role="menu" aria-label="ツール">
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.activeTab === 'participation' && !standaloneOpen}
+                onclick={selectParticipation}
+              >参加</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.showTimer}
+                onclick={selectTimer}
+              >タイマー</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.showRaffle}
+                onclick={selectRaffle}
+              >抽選</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.showPoll}
+                onclick={selectPoll}
+              >アンケート</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.showDashboard}
+                onclick={selectDashboard}
+              >振り返り</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={danmakuOpen}
+                onclick={selectDanmaku}
+              >弾幕オーバーレイ{danmakuOpen ? '（表示中）' : ''}</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.toolSettingsView === 'danmaku'}
+                onclick={selectDanmakuSettings}
+              >弾幕・OBS設定</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.toolSettingsView === 'goals'}
+                onclick={selectGoalsSettings}
+              >目標設定</button>
+              <button
+                role="menuitem"
+                class="tools-menu-item"
+                class:active={ui.toolSettingsView === 'achievements'}
+                onclick={selectAchievementsSettings}
+              >実績</button>
+            </div>
+          {/if}
+        </div>
+        <div class="tabs tabs-settings" role="tablist" aria-label="設定">
+          <button
+            role="tab"
+            class="tab-btn"
+            class:active={ui.activeTab === 'settings' && !standaloneOpen}
+            aria-selected={ui.activeTab === 'settings' && !standaloneOpen}
+            onclick={() => ui.setTab('settings')}
+          >設定</button>
+        </div>
+      </div>
+    </header>
+    <div class="draft-bar" bind:this={bar} class:shown={draft.canRevert || !!draftBarBusy || !!draft.warning || !!draft.error}>
+      <span role="status" aria-atomic="true">
+        {#if draftBarBusy}{draftBarBusy}
+        {:else if draft.dirty}
+          未保存の設定変更があります
+          {#if configSync.reloadRequired || configStale}設定の同期が必要です
+          {:else if draft.invalid || draft.oauthError}入力内容を確認してください。{draft.invalid || draft.oauthError}
+          {:else if draft.saveOnly}保存後に反映される項目があります{/if}
+        {:else if draft.mascotPreview}
+          マスコットのプレビューを元に戻せます
+        {/if}
+        {#if draft.volumeFailed}読み上げ音量は未保存です。{/if}
+        {draft.error} {draft.warning}
+      </span>
+      {#if draft.canRevert || draftBarBusy}
+        <div class="draft-actions">
+          {#if showDraftReload}
+            <button onclick={() => draft.reload()} disabled={!!draft.busy}>設定を再読み込み</button>
+          {:else if (draft.invalid || draft.oauthError) && ui.activeTab !== 'settings'}
+            <button onclick={() => ui.gotoSetting(draft.portInvalid ? 'obs' : draft.invalid.includes('NG') ? 'moderation' : draft.oauthError ? 'portability' : 'tts')}>設定を開く</button>
+          {/if}
+          {#if draft.volumeFailed}
+            <button disabled={draft.volumeLocked} onclick={() => draft.commitVolume()}>音量のみ再試行</button>
+          {/if}
+          <button class="draft-save" disabled={!draft.dirty || draft.volumePending || !!draft.busy || !!draft.blocked || !!draft.invalid || !!draft.oauthError || configSync.reloadRequired || configStale || !!configSync.reloading || !!configSync.importing} onclick={() => actOnDraft(true)}>保存</button>
+          <button disabled={draft.volumePending || !!draft.busy || !!configSync.importing} onclick={() => actOnDraft(false)}>元に戻す</button>
+        </div>
+      {:else if draft.warning || draft.error}
+        {#if showDraftReload}<button disabled={!!draft.busy} onclick={() => draft.reload()}>設定を再読み込み</button>{/if}
+        {#if draft.warning.includes('最前面')}<button disabled={draft.volumePending || !!draft.busy || !!configSync.importing} onclick={() => draft.discardDraft()}>再適用</button>{/if}
+        <button onclick={() => { draft.warning = draft.error = ''; }}>閉じる</button>
       {/if}
     </div>
-
-    <div class="header-actions">
-      <button
-        class="tts-toggle-btn"
-        class:enabled={ttsConfigured && !ttsPaused}
-        class:muted={ttsPaused}
-        disabled={!ttsConfigured || ttsToggleBusy}
-        title={!ttsConfigured ? '読み上げ方式が設定されていません' : ttsPaused ? '音声読み上げをON' : '音声読み上げをOFF'}
-        aria-label={!ttsConfigured ? '音声読み上げは設定で無効です' : ttsPaused ? '音声読み上げをON' : '音声読み上げをOFF'}
-        aria-pressed={ttsConfigured && !ttsPaused}
-        onclick={toggleTtsReading}
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M4 9v6h4l5 4V5L8 9H4Z" />
-          {#if ttsPaused || !ttsConfigured}
-            <path class="speaker-slash" d="m17 9 5 5m0-5-5 5" />
-          {:else}
-            <path class="speaker-waves" d="M16 9.5a4 4 0 0 1 0 5M18.5 7a7.5 7.5 0 0 1 0 10" />
-          {/if}
-        </svg>
-      </button>
-      <button
-        class="window-pin-btn"
-        class:active={ui.alwaysOnTop}
-        title={ui.alwaysOnTop ? '常に最前面を解除' : '常に最前面'}
-        aria-label={ui.alwaysOnTop ? '常に最前面を解除' : '常に最前面'}
-        aria-pressed={ui.alwaysOnTop}
-        onclick={toggleAlwaysOnTop}
-      >📌</button>
-      <!-- Tab switcher -->
-      <div class="tabs tabs-primary" role="tablist" aria-label="メイン表示">
-        <button
-          role="tab"
-          class="tab-btn"
-          class:active={ui.activeTab === 'comments' && !standaloneOpen}
-          aria-selected={ui.activeTab === 'comments' && !standaloneOpen}
-          onclick={() => ui.setTab('comments')}
-        >コメント</button>
-        {#if showDonationPanel}
-          <button
-            role="tab"
-            class="tab-btn"
-            class:active={ui.activeTab === 'donations' && !standaloneOpen}
-            aria-selected={ui.activeTab === 'donations' && !standaloneOpen}
-            onclick={() => ui.setTab('donations')}
-          >投げ銭</button>
-        {/if}
-        {#if showFirstCommentPanel}
-          <button
-            role="tab"
-            class="tab-btn"
-            class:active={ui.activeTab === 'firstComments' && !standaloneOpen}
-            aria-selected={ui.activeTab === 'firstComments' && !standaloneOpen}
-            onclick={() => ui.setTab('firstComments')}
-          >初見</button>
-        {/if}
-      </div>
-      <div class="tools-menu" bind:this={toolsMenuEl}>
-        <button
-          class="tab-btn tools-trigger"
-          class:active={standaloneOpen || ui.activeTab === 'participation'}
-          aria-haspopup="menu"
-          aria-expanded={toolsOpen}
-          onclick={toggleToolsMenu}
-        >ツール ▾</button>
-        {#if toolsOpen}
-          <div class="tools-dropdown" role="menu" aria-label="ツール">
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.activeTab === 'participation' && !standaloneOpen}
-              onclick={selectParticipation}
-            >参加</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.showTimer}
-              onclick={selectTimer}
-            >タイマー</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.showRaffle}
-              onclick={selectRaffle}
-            >抽選</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.showPoll}
-              onclick={selectPoll}
-            >アンケート</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.showDashboard}
-              onclick={selectDashboard}
-            >振り返り</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={danmakuOpen}
-              onclick={selectDanmaku}
-            >弾幕オーバーレイ{danmakuOpen ? '（表示中）' : ''}</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.toolSettingsView === 'danmaku'}
-              onclick={selectDanmakuSettings}
-            >弾幕・OBS設定</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.toolSettingsView === 'goals'}
-              onclick={selectGoalsSettings}
-            >目標設定</button>
-            <button
-              role="menuitem"
-              class="tools-menu-item"
-              class:active={ui.toolSettingsView === 'achievements'}
-              onclick={selectAchievementsSettings}
-            >実績</button>
-          </div>
-        {/if}
-      </div>
-      <div class="tabs tabs-settings" role="tablist" aria-label="設定">
-        <button
-          role="tab"
-          class="tab-btn"
-          class:active={ui.activeTab === 'settings' && !standaloneOpen}
-          aria-selected={ui.activeTab === 'settings' && !standaloneOpen}
-          onclick={() => ui.setTab('settings')}
-        >設定</button>
-      </div>
-    </div>
-  </header>
+  </div>
 
   <!-- ── X 自動告知バナー(Intent モード。状態は Rust が決める) ── -->
   <XAutopostBanner mode={config?.xPost?.mode ?? 'intent'} />
@@ -1003,7 +1119,7 @@
     {:else if ui.activeTab === 'participation'}
       <Participation />
     {:else}
-      <Settings onConfigSaved={onSettingsSaved} {onStartupLaunchApprovalChanged} />
+      <Settings bind:ttsPaused onConfigSaved={onSettingsSaved} {onStartupLaunchApprovalChanged} />
     {/if}
   </div>
 
@@ -1129,6 +1245,37 @@
     --fc-comment-padding-x: 4px;
   }
 
+  .draft-bar, .draft-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .draft-bar {
+    flex: none;
+    font-size: max(13px, var(--fc-comment-font-size));
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .draft-bar.shown {
+    padding: 4px 12px;
+    border-block-end: 1px solid currentColor;
+  }
+  .draft-bar span { flex: 1 1 18em; }
+  .draft-bar button {
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: 5px;
+    border: 1px solid currentColor;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .draft-bar .draft-save { background: #1565c0; color: white; font-weight: 600; }
+  .draft-bar button:focus-visible { outline: 2px solid; outline-offset: 2px; }
+  .app[data-theme='light'] .draft-bar button:focus-visible { outline-color: #20242a; }
+  .draft-bar button:disabled { opacity: .55; cursor: default; }
   .update-banner {
     display: flex;
     align-items: center;
@@ -1254,6 +1401,11 @@
   }
 
   /* Header */
+  .app-header-region {
+    position: relative;
+    flex-shrink: 0;
+  }
+
   .app-header {
     display: flex;
     align-items: center;
@@ -1442,6 +1594,57 @@
     box-shadow: 0 8px 20px rgba(0,0,0,0.35);
   }
 
+  .volume-menu { display: flex; }
+  .tools-dropdown.volume-panel {
+    right: 10px;
+    width: min(320px, calc(100vw - 12px));
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 8px 12px;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .tts-reading-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  }
+  .tts-reading-btn {
+    min-width: 64px;
+    min-height: 28px;
+    padding: 2px 8px;
+    border: 1px solid color-mix(in srgb, currentColor 36%, transparent);
+    border-radius: 4px;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+  }
+  .tts-reading-btn[aria-pressed="true"] {
+    border-color: #58a6ff;
+    background: rgba(88,166,255,0.18);
+  }
+  .tts-reading-btn:hover:not(:disabled) {
+    background: rgba(88,166,255,0.26);
+  }
+  .tts-reading-btn:disabled { opacity: .7; cursor: not-allowed; }
+  .volume-caption { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+  .volume-panel input { width: 100%; margin: 0; accent-color: #1976d2; }
+  .tts-reading-btn:focus-visible,
+  .volume-panel input:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+  .volume-panel input[aria-disabled="true"] { opacity: .55; }
+  @media (max-width: 460px) {
+    .app-header { padding: 0 6px; gap: 4px; }
+    .tools-dropdown.volume-panel { right: 6px; }
+    .header-left { overflow: hidden; }
+    .header-actions { gap: 3px; max-width: calc(100% - 4px); }
+    .tabs-primary { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .tab-btn { white-space: nowrap; padding-inline: 5px; }
+  }
+
   .tools-menu-item {
     width: 100%;
     background: none;
@@ -1525,6 +1728,11 @@
 
   .app[data-theme='light'] .tts-toggle-btn.muted {
     color: #b91c1c;
+  }
+
+  .app[data-theme='light'] .tts-reading-btn:focus-visible,
+  .app[data-theme='light'] .volume-panel input:focus-visible {
+    outline-color: #1976d2;
   }
 
   .app[data-theme='light'] .window-pin-btn.active {

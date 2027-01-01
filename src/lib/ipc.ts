@@ -1,3 +1,4 @@
+import type { Readable } from 'svelte/store';
 import type { PollDisplaySettings, PollPreferences, PollSnapshot, PollStart } from './pollView';
 /**
  * IPC layer between Tauri backend and Svelte UI.
@@ -16,7 +17,8 @@ import type {
 import { Channel, invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, primaryMonitor } from '@tauri-apps/api/window';
-import { createTtsAudioPlayer } from './ttsAudio';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { createTtsAudioPlayer, type TtsAudioPayload } from './ttsAudio';
 import type { CustomSound, SoundEffectsConfig } from './soundEffects';
 
 // ---- Tauri availability guard ----
@@ -120,7 +122,7 @@ export async function startModerationListener(): Promise<() => void> {
 export async function startTtsSpeakListener(): Promise<() => void> {
   if (!isTauri()) return () => {};
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return () => {};
-  const unlisten = await listen<TtsSpeakPayload | string>('tts-speak', (event) => {
+  const unlisten = await getCurrentWebviewWindow().listen<TtsSpeakPayload | string>('tts-speak', (event) => {
     const payload = typeof event.payload === 'string'
       ? { text: event.payload, rate: 1, pitch: 1, volume: 1, voice: '' }
       : event.payload;
@@ -165,12 +167,13 @@ export async function startTtsCancelListener(): Promise<() => void> {
  * order via a FIFO queue. 'tts-cancel' stops playback and clears the queue.
  * Returns an unlisten function. No-op outside Tauri.
  */
-export async function startTtsAudioListener(): Promise<() => void> {
+export async function startTtsAudioListener(volume: Readable<number>): Promise<() => void> {
   if (!isTauri()) return () => {};
   if (typeof window === 'undefined' || typeof Audio === 'undefined') return () => {};
   // Surface the first playback failure (autoplay block, decode error) through
   // the existing 'tts-notice' banner so a silent VOICEVOX is visible.
   let errorNotified = false;
+  let playbackIpc = Promise.resolve();
   const player = createTtsAudioPlayer(() => new Audio(), undefined, () => {
     if (errorNotified) return;
     errorNotified = true;
@@ -179,11 +182,17 @@ export async function startTtsAudioListener(): Promise<() => void> {
       message: 'VOICEVOX の音声を再生できませんでした（WebView の自動再生制限または音声データの異常）',
     };
     emit('tts-notice', notice).catch((e) => console.warn('[ttsAudio] notice emit failed', e));
+  }, (playback) => {
+    // Keep a terminal event ahead of the next item's start across async IPC calls.
+    playbackIpc = playbackIpc
+      .then(() => tauriInvoke<void>('mascot_tts_playback', { playback }))
+      .catch((e) => console.warn('[ttsAudio] playback IPC failed', e));
   });
   // Register one at a time so a failure can release what was already registered.
   const unlisteners: Array<() => void> = [];
   try {
-    unlisteners.push(await listen<string>('tts-audio', (event) => player.enqueue(event.payload)));
+    unlisteners.push(volume.subscribe(player.setVolume));
+    unlisteners.push(await getCurrentWebviewWindow().listen<string | TtsAudioPayload>('tts-audio', (event) => player.enqueue(event.payload)));
     unlisteners.push(await listen('tts-cancel', () => player.cancel()));
   } catch (e) {
     for (const un of unlisteners) un();
@@ -416,8 +425,20 @@ export interface TtsEngineProbe {
   speakers: TtsEngineSpeaker[];
 }
 
+export interface SeikaSpeaker { cid: number; name: string; prod: string | null }
+export function probeAssistantSeika(url: string, username: string, password?: string) {
+  return invoke<{ speakers: SeikaSpeaker[] }>('probe_assistant_seika', {url,username,password});
+}
 export interface TtsOptions {
+  assistantSeikaPath?: string;
+  voiceroid2Path?: string;
+  assistantSeikaUrl: string;
+  assistantSeikaUsername: string;
+  assistantSeikaEffects: Partial<Record<'speed' | 'volume' | 'pitch' | 'intonation', number | null>>;
+  assistantSeikaCid?: number | null;
+  masterVolume?: number;
   voicevoxEngine?: VoicevoxEngineKind;
+  voicevoxAutoLaunch?: boolean;
   voicevoxParams?: VoicevoxParams;
   autoSpeed?: TtsAutoSpeed;
   queue?: TtsQueueLimits;
@@ -439,6 +460,7 @@ export interface TtsOptions {
   readName?: boolean;
   omitUrl?: boolean;
   stripEmoji?: boolean;
+  zundamonStyle?: boolean;
   maxLength?: number;
   dictionary?: TtsDictEntry[];
   nameFormat?: string;
@@ -495,7 +517,57 @@ export function takeStartupRestoreFailure(): Promise<RestoreFailureNotice | null
   return invoke<RestoreFailureNotice>('take_startup_restore_failure');
 }
 
+export type MascotId = 'zundamon' | 'metan' | 'tsumugi' | 'yukari';
+
+import type { Engine } from './ttsEngines';
+
+export interface MascotSlotConfig {
+  ttsBackend?: Engine | null;
+  assistantSeikaCid?: number | null;
+  enabled: boolean;
+  showOnStartup: boolean;
+  alwaysOnTop: boolean;
+  flipX: boolean;
+  voicevoxSpeakerId?: number | null;
+}
+
+export interface MascotConfig {
+  characters: Record<MascotId, MascotSlotConfig>;
+  repeatMode: 'random' | 'avoidConsecutive';
+  reactionMode: 'allVisible' | 'speakerOnly';
+  expressionsEnabled: boolean;
+}
+
+export interface Live2dConfig {
+  modelIds: Record<MascotId, string | null>;
+}
+
+export interface MascotSnapshot {
+  character: MascotId;
+  enabled: boolean;
+  visible: boolean;
+  alwaysOnTop: boolean;
+  flipX: boolean;
+  expressionsEnabled?: boolean;
+  expressionEpoch?: number;
+  modelId: string | null;
+  stateRevision: number;
+  generation: number;
+}
+
+export interface MascotEnabledCommit {
+  revision: number | null;
+  snapshot: MascotSnapshot;
+}
+
+export interface MascotOverview {
+  windows: MascotSnapshot[];
+  voicevoxSpeakerIds: Record<Exclude<MascotId, "yukari">, number>;
+}
+
 export interface AppConfig {
+  mascot: MascotConfig;
+  live2d: Live2dConfig;
   backup: BackupSettings;
   channels: ChannelConfig[];
   obs: {
@@ -514,7 +586,7 @@ export interface AppConfig {
   timer: TimerConfig;
   effects: EffectsConfig;
   welcome: WelcomeConfig;
-  tts: { backend: 'bouyomi' | 'voicevox' | 'webSpeech' | 'none'; options: TtsOptions };
+  tts: { enabled?: boolean; backend: 'bouyomi' | 'assistantSeika' | 'voicevox' | 'webSpeech' | 'none'; options: TtsOptions };
   moderation: { ngWords: string[]; ngUsers: string[]; highlights: string[] };
   ui: {
     maxBuffer: number;
@@ -563,6 +635,7 @@ export interface XPostConfig {
   mode: 'intent' | 'api';
   intentOpen: 'button' | 'auto';
   combine: boolean;
+  youtubeOrientation?: 'horizontal' | 'vertical' | 'both';
   template: string;
   delaySecs: number;
   staleMinutes: number;
@@ -750,6 +823,7 @@ export interface Participant {
 }
 
 export interface ChannelConfig {
+  title?: string;
   platform: 'twitch' | 'youtube' | 'x' | 'niconico' | 'twitcasting';
   identifier: string; // Twitch: channel name, YouTube: videoId, X: broadcast URL/ID, niconico: lv番組ID/URL, twitcasting: 配信者ID/URL
   enabled: boolean; // Rust ChannelConfig.enabled (serde default true)
@@ -759,6 +833,7 @@ export interface ChannelConfig {
 
 /** Rust `ChannelTtsVoice`。backend ごとに該当の 1 つだけ使う。 */
 export interface ChannelTtsVoice {
+  assistantSeikaCid?: number | null;
   voicevoxSpeaker?: number;
   bouyomiVoice?: number;
   webSpeechVoice?: string;
@@ -832,7 +907,30 @@ async function invokeWithConfigSaved<T, C>(
 }
 
 /** 設定と、その時点の revision(Rust 側で保存のたびに進む)。 */
+export interface PreviewToken { epoch: number; seq: number }
+export interface DanmakuPreview extends PreviewToken { settings: import('./danmaku').DanmakuSettings | null }
+export interface PreviewReply extends PreviewToken { revision: number; appliedPatch: Record<string, unknown>; warnings: string[] }
+export function previewConfig(
+  token: PreviewToken,
+  baseRevision: number,
+  patch: Record<string, unknown>,
+  mascotToggleVersions?: Record<string, number>,
+) {
+  return invoke<PreviewReply>('preview_config', { ...token, baseRevision, patch, mascotToggleVersions });
+}
+export function setTtsMasterVolume(token: PreviewToken, volume: number) {
+  if (!Number.isFinite(volume)) throw new Error('invalidTts');
+  return invoke<{ revision: number; masterVolume: number }>('set_tts_master_volume', { ...token, volume });
+}
+export function clearConfigPreview(token: PreviewToken) {
+  return invoke<PreviewReply>('clear_config_preview', { ...token });
+}
+export function getDanmakuPreview() {
+  return invoke<DanmakuPreview>('get_danmaku_preview');
+}
 export interface ConfigSnapshot {
+  assistantSeikaPasswordConfigured?: boolean;
+  previewSync?: { epoch: number; lastSeq: number; kind: string; changed: Record<string, number>; warnings: string[] };
   config: AppConfig;
   revision: number;
 }
@@ -852,6 +950,9 @@ export async function exportCommentsCsv(csv: string): Promise<string | null> {
 export type OAuthService = 'xPost' | 'twitcasting';
 
 export interface UpdateConfigOutcome {
+  assistantSeikaPasswordConfigured?: boolean;
+  epoch?: number;
+  previewBarrier?: PreviewToken;
   warnings: string[];
   protectedOAuth: OAuthService[];
   /** 保存後の設定 revision。 */
@@ -867,8 +968,8 @@ export const configChangedError = '設定が別の操作で変更されました
  * 設定全体を保存する。`baseRevision` を渡すと、その後に別経路で保存されていた場合は
  * 保存せず `configChangedError` で拒否される。インポートは意図的な上書きなので渡さない。
  */
-export async function setConfig(config: AppConfig, baseRevision?: number): Promise<UpdateConfigOutcome | null> {
-  return invoke<UpdateConfigOutcome>('update_config', { newConfig: config, baseRevision: baseRevision ?? null });
+export async function setConfig(config: AppConfig, baseRevision?: number, previewBarrier?: PreviewToken, assistantSeikaPassword?: string): Promise<UpdateConfigOutcome | null> {
+  return invoke<UpdateConfigOutcome>('update_config', { newConfig: config, baseRevision: baseRevision ?? null, previewBarrier, assistantSeikaPassword });
 }
 
 /** 書き出し用の設定。資格情報は Rust 側で消してある(`AppConfig` の全欄は揃わない)。 */
@@ -1016,12 +1117,17 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);
 }
 
-export async function testTts(): Promise<string> {
-  return (await invoke<string>('test_tts')) ?? 'Tauri環境でのみテストできます';
+export function probeBouyomi(host: string, port: number) {
+  return invoke<void>('probe_bouyomi', { host, port });
 }
 
-export async function probeTtsEngine(engine: VoicevoxEngineKind, url: string): Promise<TtsEngineProbe> {
-  const res = await invoke<TtsEngineProbe>('probe_tts_engine', { engine, url });
+export async function testTts(backend?: Engine, character?: MascotId): Promise<string> {
+  const args = backend ? { backend, ...(character && { character }) } : undefined;
+  return (await invoke<string>('test_tts', args)) ?? 'Tauri環境でのみテストできます';
+}
+
+export async function probeTtsEngine(engine: VoicevoxEngineKind, url: string, autoLaunch = true): Promise<TtsEngineProbe> {
+  const res = await invoke<TtsEngineProbe>('probe_tts_engine', { engine, url, ...(!autoLaunch && engine === 'voicevox' && { autoLaunch }) });
   if (!res) throw new Error('Tauri環境でのみ接続テストできます');
   return res;
 }
@@ -1041,8 +1147,8 @@ export async function hideMessage(id: string, platform?: string, channel?: strin
   await invoke<void>('hide_message', { id, platform, channel });
 }
 
-export async function getObsUrl(): Promise<string | null> {
-  return invoke<string>('get_obs_url');
+export async function getObsUrl(template?: string): Promise<string | null> {
+  return invoke<string>('get_obs_url', { template });
 }
 
 export async function getObsGoalsUrl(): Promise<string> {
@@ -1172,6 +1278,10 @@ export interface GoalSkinInfo {
 
 export async function getGoalSkinInfo(): Promise<GoalSkinInfo> {
   return (await invoke<GoalSkinInfo>('get_goal_skin_info')) ?? { directory: '', files: [] };
+}
+
+export async function publishParticipationState(): Promise<void> {
+  await invoke<void>('publish_participation_state');
 }
 
 export async function getParticipants(): Promise<Participant[] | null> {
@@ -1372,6 +1482,23 @@ export async function toggleDanmakuOverlay(): Promise<boolean> {
   }
   await openDanmakuOverlay();
   return true;
+}
+
+export async function mascotSetEnabled(character: MascotId, enabled: boolean): Promise<MascotEnabledCommit | null> {
+  return invoke<MascotEnabledCommit>('mascot_set_enabled', { character, enabled });
+}
+
+export async function mascotSetVisible(character: MascotId, visible: boolean): Promise<MascotSnapshot | null> {
+  return invoke<MascotSnapshot>('mascot_set_visible', { character, visible });
+}
+
+export async function mascotSnapshot(): Promise<MascotOverview | null> {
+  return invoke<MascotOverview>('mascot_snapshot');
+}
+
+export async function onMascotState(receive: (state: MascotSnapshot) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return getCurrentWebviewWindow().listen<MascotSnapshot>('mascot-state', ({ payload }) => receive(payload));
 }
 
 export async function openUrl(url: string): Promise<void> {
@@ -1588,3 +1715,22 @@ export async function resetAchievementToPreset(id: string): Promise<AchievementD
 export async function listenerAchievements(platform: string, authorId: string): Promise<ListenerTrophy[]> {
   return (await invoke<ListenerTrophy[]>('listener_achievements', { platform, authorId })) ?? [];
 }
+
+export type Live2dModel = import('../mascot/live2d/contract').Model;
+
+export interface Live2dStatus extends Live2dConfig {
+  sdk: 'missing' | 'installed' | 'corrupt';
+  models: Live2dModel[];
+  knownModels: { source: string; path: string }[];
+}
+
+export interface ModelSelection extends Live2dConfig {
+  warning?: string;
+  revision: number | null;
+}
+
+export const live2dStatus = () => invoke<Live2dStatus>('live2d_status');
+export const live2dInstallSdk = (consent: boolean) => invoke<void>('live2d_install_sdk', { consent });
+export const live2dImportModel = (character: MascotId, path: string) => invoke<ModelSelection>('live2d_import_model', { character, path });
+export const live2dSelectModel = (character: MascotId, modelId: string | null) => invoke<ModelSelection>('live2d_select_model', { character, modelId });
+export const live2dDeleteModel = (modelId: string) => invoke<ModelSelection>('live2d_delete_model', { modelId });

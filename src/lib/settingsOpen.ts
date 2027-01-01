@@ -1,6 +1,8 @@
 /** 折り畳みの対象になる節の id。開閉の記憶はこの中の id だけを受け付ける。 */
 export const SETTINGS_SECTION_IDS: readonly string[] = [
   'settings-startup-launch',
+  'settings-mascot',
+  'settings-tts',
   'settings-appearance',
   'settings-portability',
   'settings-backup',
@@ -9,7 +11,6 @@ export const SETTINGS_SECTION_IDS: readonly string[] = [
   'settings-youtube-low-latency',
   'settings-posting',
   'settings-x-post',
-  'settings-tts',
   'settings-comment-log',
   'settings-listeners',
   'settings-integrations',

@@ -31,6 +31,7 @@
   });
   let attempt = $state<string | null>(null);
   const portInput = createCallbackPortInput(
+    'twitcasting',
     () => callbackPort, () => configRevision, (port) => onCallbackPortChange(port),
   );
   // 待受中はそのポート、それ以外は入力中の有効値から登録用 URL を出す。
@@ -255,12 +256,12 @@
     </div>
     <div class="field-row">
       <label for="twitcasting-port">待受ポート</label>
-      <input id="twitcasting-port" type="text" inputmode="numeric" value={portInput.text} oninput={portInput.onInput} disabled={fieldsLocked} autocomplete="off" />
+      <input id="twitcasting-port" type="text" inputmode="numeric" value={portInput.text} aria-invalid={portInput.port === null} aria-describedby={portInput.port === null ? "twitcasting-error" : undefined} oninput={portInput.onInput} disabled={fieldsLocked} autocomplete="off" />
     </div>
     {#if portInput.port === null}
-      <p class="warn">ポートは 1024〜65535 の整数にしてください</p>
+      <p class="warn" id="twitcasting-error">ポートは 1024〜65535 の整数にしてください</p>
     {/if}
-    <p>空欄ならアプリ既定値を使います。現在は既定値が未登録のため、自分の ClientID が必要です。ClientID はログイン時に保存します。待受ポート(既定 {DEFAULT_TWITCASTING_CALLBACK_PORT})はログイン時と「設定を保存」の両方で保存します。変えたら開発者ページのコールバック URL も登録し直してください。</p>
+    <p>空欄ならアプリ既定値を使います。現在は既定値が未設定のため、自分の ClientID が必要です。ClientID はログイン時に保存します。待受ポート(既定 {DEFAULT_TWITCASTING_CALLBACK_PORT})はログイン時と「設定を保存」の両方で保存します。変えたら開発者ページのコールバック URL も登録し直してください。</p>
     {#if callbackUrl}
       <p>ツイキャスの開発者ページでアプリを登録し、次のコールバック URL をそのまま設定してください。</p>
       <code>{callbackUrl}</code>

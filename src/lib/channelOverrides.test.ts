@@ -7,6 +7,7 @@ import {
   fromFormState,
   reapplyPendingForm,
   toFormState,
+  validCid,
   voiceOptions,
 } from './channelOverrides.ts';
 
@@ -158,4 +159,18 @@ test('reapply_keeps_a_pending_sound_choice_over_a_new_base', () => {
   const next = { ttsDisabled: false, soundDisabled: true, voice: '' };
   assert.equal(reapplyPendingForm(prev, { ...prev, soundDisabled: true }, { ...prev }, false).soundDisabled, true);
   assert.equal(reapplyPendingForm(prev, { ...prev }, next, false).soundDisabled, true);
+});
+
+test('seika_cid_accepts_only_ascii_u32_strings', () => {
+  const form = (seikaCid: string) => ({ ttsDisabled: false, soundDisabled: false, voice: '', seikaCid });
+  for (const bad of ['4294967295.0000001', '-1e-400', '1e2', '-0', '4294967296', '+1', '1.0', '0x10', '1 2', '１２']) {
+    assert.equal(validCid(bad), false, bad);
+    assert.throws(() => fromFormState(form(bad), 'voicevox'), RangeError, bad);
+  }
+  for (const [ok, cid] of [['0', 0], ['4294967295', 4294967295], [' 12 ', 12]] as const) {
+    assert.equal(validCid(ok), true, ok);
+    assert.deepEqual(fromFormState(form(ok), 'voicevox'), { ttsVoice: { assistantSeikaCid: cid } });
+  }
+  for (const empty of ['', '  ', null, undefined]) assert.equal(validCid(empty), true);
+  assert.equal(validCid(Number.NaN), false);
 });

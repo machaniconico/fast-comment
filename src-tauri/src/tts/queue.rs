@@ -6,7 +6,21 @@ use std::time::{Duration, Instant};
 use super::{TtsQueueItem, TtsQueueStatePayload};
 use crate::model::ChatMessage;
 
+#[derive(Clone, Copy)]
+pub struct TestTarget {
+    pub backend: crate::config::TtsBackendKind,
+    pub character: Option<crate::config::MascotId>,
+}
+
+impl TestTarget {
+    pub fn available(self, parent: crate::config::TtsBackendKind, mascot: &crate::config::MascotConfig) -> bool {
+        self.character.is_none_or(|id| mascot.characters[id].enabled && parent.slot(id, mascot) == self.backend)
+    }
+}
+
 pub struct TtsJob {
+    pub target: Option<TestTarget>,
+    pub speaker_reaction: Option<crate::mascot::MascotReaction>,
     pub msg: ChatMessage,
     pub item: TtsQueueItem,
     pub enqueued_at: Instant,
@@ -16,6 +30,7 @@ pub struct TtsJob {
 pub enum PushResult {
     Queued { dropped_oldest: usize },
     RejectedPaused,
+    RejectedFull,
     /// 直近の配信側削除・BAN の対象(後着分)なので読み上げない。
     RejectedModerated,
 }
@@ -43,6 +58,9 @@ impl TtsQueueCore {
         // 設定の正規化に加え、直接の呼び出しでも最低 1 件は保持する。
         let limit = max_pending.max(1);
         let mut dropped_oldest = 0;
+        if job.target.is_some() && self.jobs.len() >= limit {
+            return PushResult::RejectedFull;
+        }
         while self.jobs.len() >= limit {
             self.jobs.pop_front();
             dropped_oldest += 1;
@@ -148,6 +166,8 @@ mod tests {
         }))
         .unwrap();
         TtsJob {
+            target: None,
+            speaker_reaction: None,
             item: TtsQueueItem::from_message(&msg),
             msg,
             enqueued_at,

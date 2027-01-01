@@ -37,9 +37,15 @@ const CREDENTIALS: &[&str] = &["credentials"];
 /// 外部プログラムの起動の欄。ファイルを読んだだけで任意の exe を(昇格して)起動させないよう、
 /// 復元でも設定の読み込みでも今の値を引き継ぐ。
 const LOCAL_CONFIG_FIELDS: &[&[&str]] = &[
+    &["tts", "options", "assistantSeikaUrl"],
+    &["tts", "options", "assistantSeikaUsername"],
+    SEIKA_PATH,
+    VOICEROID_PATH,
     BOUYOMI_PATH,
     &["tts", "options", "bouyomiLaunchElevated"],
 ];
+const SEIKA_PATH: &[&str] = &["tts", "options", "assistantSeikaPath"];
+const VOICEROID_PATH: &[&str] = &["tts", "options", "voiceroid2Path"];
 /// 棒読みちゃんの起動パス。Windows のユーザー名を含みうるので、設定の書き出しには入れない。
 const BOUYOMI_PATH: &[&str] = &["tts", "options", "bouyomiPath"];
 /// OAuth の redirect URI のポート。今の Client ID に登録した値と揃えるため、
@@ -124,6 +130,8 @@ pub enum BackupError {
     Io(String),
     #[error("バックアップが不正です（{0}）")]
     Invalid(&'static str),
+    #[error("復元後の音声設定が不正です（{0}）")]
+    InvalidVoice(String),
     #[error("バックアップが見つかりません")]
     NotFound,
 }
@@ -267,7 +275,10 @@ impl Contents {
                 continue;
             };
             let (valid, reason) = match store {
-                "config.json" => (config_object(bytes).is_ok(), "設定の形式"),
+                "config.json" => {
+                    config_object(bytes)?;
+                    continue;
+                }
                 "listeners.json" => (
                     serde_json::from_slice::<HashMap<String, ListenerRecord>>(bytes).is_ok(),
                     "リスナー記録の形式",
@@ -553,9 +564,20 @@ fn json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>> {
     serde_json::from_slice(bytes).map_err(|_| BackupError::Invalid("JSON の形式"))
 }
 
+// 他の欄は既存の伏せ字・復元規則のため入力のまま保持する。
+fn canonicalize_mascots(config: &mut serde_json::Map<String, Value>, typed: &AppConfig) {
+    config.insert("mascot".into(), serde_json::json!(typed.mascot));
+    config.insert("live2d".into(), serde_json::json!(typed.live2d));
+}
+
 fn config_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>> {
-    let config = json_object(bytes)?;
-    serde_json::from_slice::<AppConfig>(bytes).map_err(|_| BackupError::Invalid("設定の形式"))?;
+    let mut config = json_object(bytes)?;
+    if let Some(mascot) = config.get("mascot") {
+        AppConfig::validate_seika(&mut serde_json::json!({"mascot": mascot}), false)
+            .map_err(BackupError::InvalidVoice)?;
+    }
+    let typed = serde_json::from_slice::<AppConfig>(bytes).map_err(|_| BackupError::Invalid("設定の形式"))?;
+    canonicalize_mascots(&mut config, &typed);
     // Struct deserializers can also read positional arrays. Sensitive fields must
     // be addressable by name when they are cleared or replaced.
     for path in [
@@ -672,6 +694,7 @@ fn set_config_field(
 }
 
 /// 設定にある鍵・トークン・Cookie を、残存検査用の正規表現として集める。
+/// Seika のパスワードは固定語彙や項目名にも一致し得るため、設定内では scrub_seika で扱う。
 fn collect_secrets(config: &serde_json::Map<String, Value>) -> BTreeSet<String> {
     let mut secrets = BTreeSet::new();
     for field in CREDENTIAL_SECRETS {
@@ -683,8 +706,129 @@ fn collect_secrets(config: &serde_json::Map<String, Value>) -> BTreeSet<String> 
     secrets
 }
 
+/// 内蔵 OBS テンプレの ID(`templates/<id>/`)。テンプレ欄は自由入力でもあるため、名前の文法ではなく一覧で照合する。
+const BUILTIN_TEMPLATES: [&str; 15] = [
+    "bubble",
+    "danmaku",
+    "default",
+    "donation",
+    "effects",
+    "goals",
+    "goals-neon",
+    "goals-retro",
+    "participation",
+    "poll",
+    "ranking",
+    "simple",
+    "ticker",
+    "timer",
+    "trophy",
+];
+
+// 同名のキーが overrides 等にも現れるため、パスと固定語彙の両方を照合する。
+fn fixed_config_value(path: &[&str], value: &str) -> bool {
+    match path {
+        ["channels", "[]", "platform"] => {
+            matches!(value, "twitch" | "youtube" | "x" | "niconico" | "twitcasting")
+        }
+        ["tts", "backend"] => matches!(
+            value,
+            "assistantSeika" | "bouyomi" | "voicevox" | "webSpeech" | "none"
+        ),
+        ["tts", "options", "voicevoxEngine"] => matches!(value, "voicevox" | "aivisSpeech"),
+        ["mascot", "characters", "zundamon" | "metan" | "tsumugi" | "yukari", "ttsBackend"] =>
+            matches!(value, "assistantSeika" | "bouyomi" | "voicevox" | "webSpeech"),
+        ["mascot", "repeatMode"] => matches!(value, "random" | "avoidConsecutive"),
+        ["mascot", "reactionMode"] => matches!(value, "allVisible" | "speakerOnly"),
+        ["obs", "position"] => matches!(value, "top" | "bottom"),
+        ["obs" | "goals", "template"] => BUILTIN_TEMPLATES.contains(&value),
+        ["goals", "layout"] => matches!(value, "horizontal" | "vertical" | "grid"),
+        ["goals", "skin"] => matches!(value, "glass" | "solid" | "minimal"),
+        ["timer", "mode"] => matches!(value, "countdown" | "elapsed"),
+        ["poll", "source"] => matches!(value, "chat" | "twitch" | "youtube"),
+        ["poll", "display"] => matches!(value, "bar-h" | "bar-v" | "pie" | "donut" | "number"),
+        ["effects", "rules", "[]", "target"] => matches!(value, "app" | "obs" | "both"),
+        ["effects", "rules", "[]", "animation"] => crate::config::EFFECT_ANIMATIONS.contains(&value),
+        ["xPost", "mode"] => matches!(value, "intent" | "api"),
+        ["xPost", "intentOpen"] => matches!(value, "button" | "auto"),
+        ["xPost", "youtubeOrientation"] => matches!(value, "horizontal" | "vertical" | "both"),
+        ["twitcasting", "mode"] => matches!(value, "auto" | "official" | "unofficial"),
+        ["soundEffects", "superChat" | "bits" | "gift" | "membership" | "firstComment", "sound"] => {
+            value.starts_with("builtin:") && crate::sound_effects::is_valid_sound_ref(value)
+        }
+        _ => false,
+    }
+}
+
+fn scrub_seika<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str]) {
+    let reflected = |s: &str| secrets.iter().any(|token| !token.is_empty() && s.contains(*token));
+    match v {
+        Value::String(s) => {
+            if !fixed_config_value(path, s) && reflected(s) {
+                s.clear();
+            }
+        }
+        Value::Array(items) => {
+            path.push("[]");
+            for item in items {
+                scrub_seika(item, path, secrets);
+            }
+            path.pop();
+        }
+        Value::Object(fields) => {
+            // 可変マップではキー自体も自由入力。固定の項目名は変更しない。
+            if matches!(
+                path.as_slice(),
+                ["youtubeOverrides", "paths"]
+                    | ["xOverrides" | "niconicoOverrides" | "twitcastingOverrides", "endpoints"]
+                    | ["twitcastingOverrides", "patterns"]
+                    | ["tts", "options", "assistantSeikaEffects"]
+            ) {
+                fields.retain(|key, _| !reflected(key));
+            }
+            for (key, value) in fields {
+                path.push(key);
+                scrub_seika(value, path, secrets);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// zip と設定の書き出しで共通の伏せ方。`credentials` の扱いだけ呼び出し側で分かれる。
 fn redact_overrides(config: &mut serde_json::Map<String, Value>) {
+    for path in [BOUYOMI_PATH, SEIKA_PATH, VOICEROID_PATH] {
+        set_config_field(config, path, None);
+    }
+    // JSON の整数値はエクスポートと zip の両方で同じ表現にする。
+    if let Some(effects) = config.get_mut("tts")
+        .and_then(|tts| tts.pointer_mut("/options/assistantSeikaEffects"))
+        .and_then(Value::as_object_mut)
+    {
+        for value in effects.values_mut() {
+            if let Some(n) = value.as_f64().filter(|n| n.fract() == 0.0 && n.abs() <= 9007199254740991.0) {
+                *value = Value::from(n as i64);
+            }
+        }
+    }
+    if let Some(p) = config_field(config, &["credentials", "assistantSeikaPassword"])
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+    {
+        let user = config_field(config, &["tts", "options", "assistantSeikaUsername"])
+            .and_then(Value::as_str)
+            .unwrap_or("SeikaServerUser");
+        let encoded = crate::tts::voicevox::base64_encode::encode(format!("{user}:{p}").as_bytes());
+        for (key, value) in config.iter_mut() {
+            scrub_seika(value, &mut vec![key.as_str()], &[&p, p.trim(), &encoded]);
+        }
+    }
+    for field in ["assistantSeikaUrl", "assistantSeikaUsername"] {
+        set_config_field(config, &["tts", "options", field], None);
+    }
+
     for path in OVERRIDE_SECRETS {
         set_config_field(config, path, None);
     }
@@ -717,7 +861,6 @@ pub(crate) fn export_config(config: &AppConfig) -> std::result::Result<Value, &'
     let secrets = collect_secrets(&exported);
     redact_overrides(&mut exported);
     set_config_field(&mut exported, CREDENTIALS, None);
-    set_config_field(&mut exported, BOUYOMI_PATH, None);
     let exported = Value::Object(exported);
     let text = exported.to_string();
     match contains_secret(secrets, std::iter::once(text.as_bytes())) {
@@ -729,9 +872,15 @@ pub(crate) fn export_config(config: &AppConfig) -> std::result::Result<Value, &'
 
 /// 設定の読み込み(SPEC §8.1)の入力。`config` がオブジェクトでないファイルは、型変換の前に拒否する
 /// (serde は配列からも struct を読める)。エラー文は固定。
-pub(crate) fn parse_import(value: Value) -> std::result::Result<AppConfig, String> {
+pub(crate) fn parse_import(mut value: Value) -> std::result::Result<AppConfig, String> {
     if !value.is_object() {
         return Err("設定の形式が不正です (項目 .)".into());
+    }
+    if let Some(obj)=value.as_object_mut(){
+        obj.remove("credentials");
+        for field in ["assistantSeikaUrl", "assistantSeikaUsername"] {
+            set_config_field(obj, &["tts", "options", field], None);
+        }
     }
     AppConfig::from_config_update(value)
 }
@@ -813,7 +962,7 @@ pub(crate) fn import_notices(
         notices.push(X_POST_DISABLED_BY_IMPORT);
     }
     // 取り込みでは、保存後の自動起動をしない(ファイルの接続先・ポートに合わせて起動させない)。
-    if merged.tts.backend == Bouyomi && current.tts.backend != Bouyomi {
+    if merged.active_engine(Bouyomi) && !current.active_engine(Bouyomi) {
         notices.push(BOUYOMI_NOT_LAUNCHED_BY_IMPORT);
     }
     let (file, current) = (&file.tts.options, &current.tts.options);
@@ -841,9 +990,14 @@ fn snapshot(config_dir: &Path, now_ms: u64) -> Result<Contents> {
         }
     }
     let mut secrets = BTreeSet::new();
+    let mut seika = BTreeSet::new();
     if let Some(bytes) = contents.files.get_mut("config.json") {
         let mut config = config_object(bytes)?;
         secrets = collect_secrets(&config);
+        collect_secret(
+            config_field(&config, &["credentials", "assistantSeikaPassword"]),
+            &mut seika,
+        );
         redact_overrides(&mut config);
         set_config_field(&mut config, CREDENTIALS, Some(empty_credentials()));
         contents.total_bytes -= bytes.len() as u64;
@@ -870,7 +1024,13 @@ fn snapshot(config_dir: &Path, now_ms: u64) -> Result<Contents> {
         .files
         .iter()
         .flat_map(|(name, bytes)| [name.as_bytes(), bytes.as_slice()]);
-    if contains_secret(secrets, files)? {
+    // config.json は固定語彙とパスワードを区別して掃除済み。他のファイルは全文を検査する。
+    let other_files = contents
+        .files
+        .iter()
+        .filter(|(name, _)| name.as_str() != "config.json")
+        .flat_map(|(name, bytes)| [name.as_bytes(), bytes.as_slice()]);
+    if contains_secret(secrets, files)? || contains_secret(seika, other_files)? {
         return Err(BackupError::Invalid(
             "バックアップ対象に資格情報が含まれています",
         ));
@@ -1162,37 +1322,43 @@ fn retry_rollback<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     operation()
 }
 
-fn prepare_config(config_dir: &Path, snapshot: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
-    let mut current = read_config(config_dir)?.unwrap_or_default();
-    let mut restored = snapshot.map(json_object).transpose()?.unwrap_or_default();
-    if snapshot.is_none() {
-        // An absent file carries forward only effective local values.
-        let typed = serde_json::from_value::<AppConfig>(Value::Object(current))
+pub(crate) fn prepare_config(
+    config_dir: &Path,
+    snapshot: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>> {
+    let local = read_config(config_dir)?;
+    let fresh = || serde_json::to_value(AppConfig::default()).expect("default config serializes");
+    let (current, mut restored) = if let Some(bytes) = snapshot {
+        // 復元先にファイルがない場合だけ、新規プロファイルの接続先を使う。
+        let current = local.unwrap_or_else(|| fresh().as_object().unwrap().clone());
+        (current, json_object(bytes)?)
+    } else {
+        // 設定のない世代に戻す場合も、端末固有の値だけは新規設定に引き継ぐ。
+        let Some(local) = local else { return Ok(None) };
+        let typed = serde_json::from_value::<AppConfig>(Value::Object(local))
             .map_err(|_| BackupError::Invalid("設定の形式"))?;
-        current = serde_json::to_value(typed)
-            .expect("config serializes")
-            .as_object()
-            .expect("config object")
-            .clone();
-        let defaults =
-            serde_json::to_value(AppConfig::default()).expect("default config serializes");
+        let current = serde_json::to_value(typed).expect("config serializes");
+        let defaults = fresh();
+        let current = current.as_object().expect("config object");
         let defaults = defaults.as_object().expect("config object");
-        for path in URL_FIELDS.iter().copied().chain(kept_fields()) {
-            if config_field(&current, path) == config_field(defaults, path) {
-                set_config_field(&mut current, path, None);
-            }
+        if URL_FIELDS.iter().copied().chain(kept_fields())
+            .all(|path| config_field(current, path) == config_field(defaults, path))
+        {
+            return Ok(None);
         }
-    }
+        (current.clone(), defaults.clone())
+    };
     for path in URL_FIELDS.iter().copied().chain(kept_fields()) {
         set_config_field(&mut restored, path, config_field(&current, path).cloned());
     }
-    if snapshot.is_none() && restored.is_empty() {
-        return Ok(None);
-    }
+    let mut checked = Value::Object(restored.clone());
+    AppConfig::validate_seika(&mut checked, true)
+        .map_err(BackupError::InvalidVoice)?;
     let bytes = encode(&restored)?;
-    serde_json::from_slice::<AppConfig>(&bytes)
+    let typed = serde_json::from_slice::<AppConfig>(&bytes)
         .map_err(|_| BackupError::Invalid("復元後の設定の形式"))?;
-    Ok(Some(bytes))
+    canonicalize_mascots(&mut restored, &typed);
+    Ok(Some(encode(&restored)?))
 }
 
 fn install_pending(config_dir: &Path, pending: &Path, now_ms: u64) -> Result<()> {
@@ -1565,7 +1731,7 @@ mod tests {
         write(
             root,
             "config.json",
-            r#"{"credentials":{},"backup":{"keep":8}}"#,
+            r#"{"credentials":{},"backup":{"keep":8},"tts":{"options":{"assistantSeikaUrl":"http://localhost:7180"}}}"#,
         );
         write(root, "listeners.json", "{}");
         write(root, "templates/custom/file.html", "current");
@@ -1635,6 +1801,101 @@ mod tests {
     }
 
     #[test]
+    fn seika_password_collision_preserves_fixed_values_in_export_and_backup() {
+        for password in ["bouyomi", "random", "x", "speakerOnly", "aivisSpeech"] {
+            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+                "credentials": {"assistantSeikaPassword": password},
+                "channels": [{"platform": "x", "identifier": "broadcast"}],
+                "tts": {"backend": "bouyomi", "options": {
+                    "voicevoxEngine": "aivisSpeech", "webSpeechVoice": password
+                }},
+                "mascot": {"repeatMode": "random", "reactionMode": "speakerOnly"},
+                "youtubeOverrides": {"paths": {"backend": format!("prefix-{password}-suffix")}}
+            }))
+            .unwrap();
+            let imported = parse_import(export_config(&cfg).unwrap()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let json = serde_json::to_string(&cfg).unwrap();
+            write(dir.path(), "config.json", &json);
+            let path = create_backup(dir.path(), 1).unwrap().unwrap();
+            let archive = read_archive(&path).unwrap();
+            let backed_up: AppConfig =
+                serde_json::from_slice(&archive.files["config.json"]).unwrap();
+            for portable in [imported, backed_up] {
+                assert_eq!(portable.tts.backend, crate::config::TtsBackendKind::Bouyomi);
+                assert_eq!(portable.channels[0].platform, cfg.channels[0].platform);
+                assert_eq!(portable.mascot.repeat_mode, cfg.mascot.repeat_mode);
+                assert_eq!(portable.mascot.reaction_mode, cfg.mascot.reaction_mode);
+                assert_eq!(
+                    portable.tts.options.voicevox_engine,
+                    cfg.tts.options.voicevox_engine
+                );
+                assert!(portable.tts.options.web_speech_voice.is_empty());
+                assert!(portable.youtube_overrides.paths["backend"].is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_templates_match_bundled_directories() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates");
+        let mut bundled: Vec<String> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.path().join("index.html").is_file())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect();
+        bundled.sort();
+        assert_eq!(bundled, BUILTIN_TEMPLATES);
+    }
+
+    #[test]
+    fn seika_password_collision_preserves_only_builtin_template_ids() {
+        // (パスワード, obs.template, goals.template, 残る obs, 残る goals)
+        let mut cases = vec![
+            ("neon", "default", "goals-neon", "default", "goals-neon"),
+            ("retro", "goals-retro", "goals-retro", "goals-retro", "goals-retro"),
+            ("goals", "goals", "goals", "goals", "goals"),
+            ("neon", "custom:neon", "custom:my-neon", "", ""),
+            ("default", "custom:default", "custom:default", "", ""),
+            ("hunter2", "hunter2", "custom:hunter2", "", ""),
+            ("neon", "custom:mine", "custom:mine", "custom:mine", "custom:mine"),
+        ];
+        cases.extend(BUILTIN_TEMPLATES.map(|id| (id, id, "goals", id, "goals")));
+        for (password, obs, goals, kept_obs, kept_goals) in cases {
+            let mut cfg = AppConfig::default();
+            cfg.credentials.assistant_seika_password = password.into();
+            cfg.obs.template = obs.into();
+            cfg.goals.template = goals.into();
+            let exported = export_config(&cfg).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "config.json", &serde_json::to_string(&cfg).unwrap());
+            let path = create_backup(dir.path(), 1).unwrap().unwrap();
+            let archive = read_archive(&path).unwrap();
+            let backed_up: Value = serde_json::from_slice(&archive.files["config.json"]).unwrap();
+            for portable in [exported, backed_up] {
+                assert_eq!(portable["obs"]["template"], kept_obs, "{password} / {obs}");
+                assert_eq!(portable["goals"]["template"], kept_goals, "{password} / {goals}");
+            }
+        }
+    }
+
+    #[test]
+    fn seika_fixed_value_is_still_a_secret_in_other_backup_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "config.json",
+            r#"{"credentials":{"assistantSeikaPassword":"allVisible"}}"#,
+        );
+        write(dir.path(), "skin/custom.css", "/* allVisible */");
+        assert!(matches!(
+            create_backup(dir.path(), 1),
+            Err(BackupError::Invalid("バックアップ対象に資格情報が含まれています"))
+        ));
+    }
+
+    #[test]
     fn backup_empties_override_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1651,6 +1912,64 @@ mod tests {
         let config: AppConfig = serde_json::from_slice(&archive.files["config.json"]).unwrap();
         assert!(config.x_overrides.bearer_token.is_none());
         assert!(config.youtube_overrides.api_key.is_none());
+    }
+
+    #[test]
+    fn restore_distinguishes_missing_local_file_from_legacy_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let restore = |snapshot: Option<&[u8]>| {
+            let bytes = prepare_config(dir.path(), snapshot).unwrap().unwrap();
+            serde_json::from_slice::<AppConfig>(&bytes).unwrap()
+        };
+        assert!(prepare_config(dir.path(), None).unwrap().is_none());
+        let incoming = parse_import(serde_json::json!({})).unwrap();
+        assert_eq!(incoming.tts.options.assistant_seika_url, "http://127.0.0.1:7180");
+        assert_eq!(restore(Some(b"{}")), merge_import(&incoming, &AppConfig::default()).unwrap());
+        for local in ["{}", r#"{"tts":{"options":{"assistantSeikaUrl":""}}}"#] {
+            write(dir.path(), "config.json", local);
+            assert_eq!(restore(Some(b"{}")), incoming);
+            let mut expected = AppConfig::default();
+            expected.tts.options.assistant_seika_url = crate::tts::seika::legacy_url();
+            assert_eq!(restore(None), expected);
+        }
+    }
+
+    #[test]
+    fn local_speech_paths_ignore_incoming_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let incoming =
+            r#"{"tts":{"options":{"assistantSeikaPath":"x.exe","voiceroid2Path":"y.exe"}}}"#;
+        let file = serde_json::from_str(incoming).unwrap();
+        write(dir.path(), "config.json", incoming);
+        let zip = snapshot(dir.path(), 1).unwrap();
+        let exported: Value = serde_json::from_slice(&zip.files["config.json"]).unwrap();
+        for key in ["assistantSeikaPath", "voiceroid2Path"] {
+            assert!(exported["tts"]["options"].get(key).is_none());
+        }
+        for local in [
+            "{}",
+            r#"{"tts":{"options":{"assistantSeikaPath":"","voiceroid2Path":""}}}"#,
+            r#"{"tts":{"options":{"assistantSeikaPath":"a.exe","voiceroid2Path":"b.exe"}}}"#,
+        ] {
+            write(dir.path(), "config.json", local);
+            let current: AppConfig = serde_json::from_str(local).unwrap();
+            let bytes = prepare_config(dir.path(), Some(incoming.as_bytes()))
+                .unwrap()
+                .unwrap();
+            for result in [
+                serde_json::from_slice::<AppConfig>(&bytes).unwrap(),
+                merge_import(&file, &current).unwrap(),
+            ] {
+                assert_eq!(
+                    result.tts.options.assistant_seika_path,
+                    current.tts.options.assistant_seika_path
+                );
+                assert_eq!(
+                    result.tts.options.voiceroid2_path,
+                    current.tts.options.voiceroid2_path
+                );
+            }
+        }
     }
 
     #[test]
@@ -2195,6 +2514,7 @@ mod tests {
         let mut config = AppConfig {
             // 全フィールドを列挙する(欄を足した時にコンパイルエラーで気付く)。
             credentials: CredentialsConfig {
+                assistant_seika_password: String::new(),
                 twitch_oauth: format!("oauth:{}", secret("twitch-oauth")),
                 twitch_username: secret("twitch-username"),
                 twitch_client_id: secret("twitch-client-id"),
@@ -2213,6 +2533,8 @@ mod tests {
         // 読み上げの送り先はこの PC(取り込みでファイルの値を使う条件)。
         config.tts.options.voicevox_url =
             format!("http://syn-{tag}-user:syn-{tag}-pass@127.0.0.1:50021/{tag}");
+        config.tts.options.assistant_seika_path = format!("syn-{tag}-user/seika.exe");
+        config.tts.options.voiceroid2_path = format!("syn-{tag}-user/voice.exe");
         config.tts.options.bouyomi_path = format!("C:\\Users\\syn-{tag}-user\\BouyomiChan.exe");
         config
             .x_overrides
@@ -2237,6 +2559,10 @@ mod tests {
         file.x_overrides.endpoints = current.x_overrides.endpoints.clone();
         file.x_post.callback_port = current.x_post.callback_port;
         file.twitcasting.callback_port = current.twitcasting.callback_port;
+        file.tts.options.assistant_seika_url = current.tts.options.assistant_seika_url.clone();
+        file.tts.options.assistant_seika_username = current.tts.options.assistant_seika_username.clone();
+        file.tts.options.assistant_seika_path = current.tts.options.assistant_seika_path.clone();
+        file.tts.options.voiceroid2_path = current.tts.options.voiceroid2_path.clone();
         file.tts.options.bouyomi_path = current.tts.options.bouyomi_path.clone();
         file.tts.options.bouyomi_launch_elevated = current.tts.options.bouyomi_launch_elevated;
         file.x_post.enabled = false;
@@ -2287,7 +2613,9 @@ mod tests {
         // 資格情報ではない設定はそのまま書き出す。
         assert_eq!(exported["obs"]["port"], 11190);
         // 起動パスは Windows のユーザー名を含みうるので書き出さない。取り込みは今の値を残す。
-        assert!(exported["tts"]["options"].get("bouyomiPath").is_none());
+        for key in ["bouyomiPath", "assistantSeikaPath", "voiceroid2Path"] {
+            assert!(exported["tts"]["options"].get(key).is_none());
+        }
         assert_eq!(exported["tts"]["options"]["bouyomiHost"], "127.0.0.1");
 
         // 既定の設定には伏せる値が無く、欄だけが消える。
@@ -2357,7 +2685,7 @@ mod tests {
         ] {
             let merged =
                 merge_import(&AppConfig::from_config_update(file).unwrap(), &current).unwrap();
-            assert_eq!(merged, expected_import(AppConfig::default(), &current));
+            assert_eq!(merged, expected_import(serde_json::from_str("{}").unwrap(), &current));
             assert_eq!(merged.credentials, current.credentials);
             assert_eq!(merged.x_overrides, current.x_overrides);
         }
@@ -2479,7 +2807,7 @@ mod tests {
                 Err("設定の形式が不正です (項目 .)".to_string())
             );
         }
-        assert_eq!(parse_import(serde_json::json!({})), Ok(AppConfig::default()));
+        assert_eq!(parse_import(serde_json::json!({})), Ok(serde_json::from_str("{}").unwrap()));
     }
 
     #[test]

@@ -521,7 +521,7 @@ fn poll_wait_ms(timeout_ms: Option<u64>, had_activity: bool) -> u64 {
 /// 配信URL もしくは生の videoId から videoId を抽出する。
 ///
 /// 対応: `https://www.youtube.com/watch?v=ID`, `https://youtu.be/ID`,
-/// `https://www.youtube.com/live/ID`, それ以外はそのまま videoId とみなす。
+/// `https://www.youtube.com/live/ID`, `/shorts/ID`, それ以外はそのまま videoId とみなす。
 pub fn extract_video_id(input: &str) -> String {
     let s = input.trim();
 
@@ -530,9 +530,7 @@ pub fn extract_video_id(input: &str) -> String {
         let tail = &s[idx + "youtu.be/".len()..];
         return cut_id(tail);
     }
-    // /live/<id>
-    if let Some(idx) = s.find("/live/") {
-        let tail = &s[idx + "/live/".len()..];
+    if let Some((_, tail)) = s.split_once("/live/").or_else(|| s.split_once("/shorts/")) {
         return cut_id(tail);
     }
     // watch?v=<id>
@@ -547,7 +545,7 @@ pub fn extract_video_id(input: &str) -> String {
 
 /// YouTube identifier がチャンネル指定かどうかを判定する。
 ///
-/// 11桁 videoId / watch URL / youtu.be / /live/<videoId> は従来の配信単体扱いのまま。
+/// 11桁 videoId / watch URL / youtu.be / /live/<videoId> / /shorts/<videoId> は従来の配信単体扱いのまま。
 pub fn is_channel_identifier(input: &str) -> bool {
     live_resolve::parse_channel_identifier(input).is_some()
 }
@@ -598,6 +596,9 @@ mod tests {
 
     #[test]
     fn classifies_direct_video_ids_as_video_mode() {
+        let shorts = "https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share";
+        assert_eq!(extract_video_id(shorts), "dQw4w9WgXcQ");
+        assert!(!is_channel_identifier(shorts));
         assert!(!is_channel_identifier("dQw4w9WgXcQ"));
         assert!(!is_channel_identifier(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"

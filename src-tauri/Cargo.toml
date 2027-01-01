@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-runtime = "2"
 tauri-plugin-shell = "2"
 # 自動更新後の再起動(relaunch)
 tauri-plugin-process = "2"
@@ -47,11 +48,15 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 tower = { version = "0.5", features = ["util"] }
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip_current = { package = "zip", version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+encoding_rs = "0.8"
 
+tempfile = "3"
+percent-encoding = "2"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
+unicode-segmentation = "1"
 url = "2"
 subtle = "2"
 getrandom = "0.2"
@@ -68,6 +73,7 @@ regex = "1"
 # native OS credential store. Platform-specific features avoid shipping an
 # unused cross-platform keyring backend.
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -84,10 +90,11 @@ tauri-plugin-single-instance = "2"
 
 # API / integrations の受け入れテスト(tests/acceptance)用。
 [dev-dependencies]
+# Integration tests use the string-returning ZipFile::name API.
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tokio = { version = "1", features = ["full", "test-util"] }
-tempfile = "3"
 
 # ビルド時間優先の release。fat LTO + codegen-units=1 は毎ビルド3分超かかる
 # 割にサイズ数%しか稼げないため、thin LTO + 並列 + incremental にしている。

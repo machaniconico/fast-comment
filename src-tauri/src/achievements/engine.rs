@@ -1163,6 +1163,7 @@ mod tests {
             Arc::new(FailTwice(AtomicUsize::new(0))),
         );
         let event = LiveEvent::Started(LiveStream {
+            orientation: Default::default(),
             platform: Platform::Youtube,
             channel_identifier: "channel".to_owned(),
             stream_id: "stream".to_owned(),
@@ -1202,6 +1203,7 @@ mod tests {
         let engine = AchievementEngine::open(dir.path(), defs.clone(), 1);
         engine.on_live_event(
             &LiveEvent::Started(LiveStream {
+                orientation: Default::default(),
                 platform: Platform::Youtube,
                 channel_identifier: "channel".to_owned(),
                 stream_id: "stream".to_owned(),

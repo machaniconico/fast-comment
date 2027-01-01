@@ -18,9 +18,19 @@ pub enum Platform {
     Twitcasting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamOrientation {
+    #[default]
+    Unknown,
+    Horizontal,
+    Vertical,
+}
+
 /// 配信 1 回分の情報(X 自動告知の入力)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveStream {
+    pub orientation: StreamOrientation,
     pub platform: Platform,
     /// 設定の ChannelConfig.identifier をそのまま(印の照合キー)。ツイキャスだけは抽出した screen_id の小文字
     pub channel_identifier: String,
@@ -134,6 +144,8 @@ pub struct Participant {
     pub platform: String,
     pub user_id: String,
     pub name: String,
+    #[serde(skip)]
+    pub(crate) shared_anonymous: bool,
     pub picked: bool,
 }
 

@@ -53,6 +53,7 @@
   });
   let attempt = $state<string | null>(null);
   const portInput = createCallbackPortInput(
+    'xpost',
     () => xPost.callbackPort, () => configRevision, (port) => onCallbackPortChange(port),
   );
   let latestStatus = $state<XPostStatus | null>(null);
@@ -329,6 +330,17 @@
 {/if}
 
 <div class="field-row">
+  <label for="xpost-youtube-orientation">YouTube 同時配信の投稿対象</label>
+  <select id="xpost-youtube-orientation" class="platform-select"
+    bind:value={() => xPost.youtubeOrientation ?? 'horizontal', (value) => xPost.youtubeOrientation = value}>
+    <option value="horizontal">横長配信のみ（既定）</option>
+    <option value="vertical">縦型配信のみ（Shorts）</option>
+    <option value="both">横長・縦型の両方</option>
+  </select>
+  <span class="hint-inline">向きが不明な配信は横長として扱います。コメントはどちらも受信します。</span>
+</div>
+
+<div class="field-row">
   <label for="xpost-combine">同時配信を 1 件にまとめる</label>
   <input id="xpost-combine" type="checkbox" bind:checked={xPost.combine} class="chk" />
   <span class="hint-inline">オフなら配信ごとに 1 件</span>
@@ -415,7 +427,7 @@
   </div>
   <div class="field-row">
     <label for="xpost-port">コールバックポート</label>
-    <input id="xpost-port" type="text" inputmode="numeric" value={portInput.text} oninput={portInput.onInput} disabled={fieldsLocked} class="num-input" />
+    <input id="xpost-port" type="text" inputmode="numeric" value={portInput.text} aria-invalid={portInput.port === null} aria-describedby={portInput.port === null ? "xpost-error" : undefined} oninput={portInput.onInput} disabled={fieldsLocked} class="num-input" />
     <span class="hint-inline">既定 47821。変えたら X の登録も直す</span>
   </div>
   <div class="field-row">
@@ -424,7 +436,7 @@
       <code class="xpost-url">{displayCallbackUrl}</code>
       <button type="button" class="btn-small" onclick={copyCallbackUrl} disabled={allFieldsLocked}>{copied ? 'コピーしました' : 'コピー'}</button>
     {:else}
-      <span class="xpost-error">ポートは 1024〜65535 の整数にしてください</span>
+      <span class="xpost-error" id="xpost-error">ポートは 1024〜65535 の整数にしてください</span>
     {/if}
   </div>
 

@@ -106,8 +106,7 @@ impl VoicevoxClient {
         Ok(check(resp)?.bytes().await?.to_vec())
     }
 
-    /// `/version` と `/speakers` を取得する。欠落は寛容に None / スキップで劣化させる。
-    pub async fn probe(&self) -> anyhow::Result<TtsEngineProbe> {
+    pub(crate) async fn version(&self) -> anyhow::Result<String> {
         let version: Value = self
             .http
             .get(format!("{}/version", self.base_url))
@@ -117,7 +116,12 @@ impl VoicevoxClient {
             .error_for_status()?
             .json()
             .await?;
-        let version = version.as_str().unwrap_or_default().to_string();
+        Ok(version.as_str().unwrap_or_default().to_string())
+    }
+
+    /// `/version` と `/speakers` を取得する。欠落は寛容に None / スキップで劣化させる。
+    pub async fn probe(&self) -> anyhow::Result<TtsEngineProbe> {
+        let version = self.version().await?;
 
         let speakers: Value = self
             .http

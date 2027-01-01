@@ -161,6 +161,8 @@ pub fn next_timer_snapshot(
         }
         crate::api::TimerAction::Reset => {
             next.state = "idle".to_string();
+            next.duration_sec = default_duration_sec;
+            next.mode = if mode == "elapsed" { "elapsed" } else { "countdown" }.into();
             next.base_elapsed_sec = 0;
             next.running_since_ms = 0;
             next.updated_at = now_ms;
@@ -266,7 +268,7 @@ impl YoutubeMetadataUpdate {
 pub fn spawn_stats_aggregator(
     mut bus_rx: broadcast::Receiver<crate::bus::SequencedChat>,
     stats_tx: watch::Sender<StatsSnapshot>,
-    mut config_rx: watch::Receiver<AppConfig>,
+    mut config_rx: watch::Receiver<(Vec<crate::config::ChannelConfig>, crate::config::GoalsConfig)>,
     mut metadata_rx: mpsc::Receiver<YoutubeMetadataUpdate>,
     achievement_defs: Arc<DefsStore>,
     app: AppHandle,
@@ -281,7 +283,8 @@ pub fn spawn_stats_aggregator(
         let mut viewers_max = 0u32;
         let mut viewer_scopes: HashMap<String, HashSet<String>> = HashMap::new();
         let mut metadata: HashMap<String, MetadataState> = HashMap::new();
-        let mut config = config_rx.borrow().clone();
+        let (channels, goals) = config_rx.borrow().clone();
+        let mut config = AppConfig { channels, goals, ..Default::default() };
 
         let mut ticker = interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -360,7 +363,16 @@ pub fn spawn_stats_aggregator(
                     if changed.is_err() {
                         break;
                     }
-                    config = config_rx.borrow_and_update().clone();
+                    let (channels, goals) = config_rx.borrow_and_update().clone();
+                    config.goals = goals;
+                    if channels == config.channels {
+                        snapshot.goals_enabled = config.goals.enabled;
+                        snapshot.goals = goals_from_config(&config);
+                        snapshot.goals_visible = goals_visibility_from_config(&config);
+                        publish_snapshot(&stats_tx, &app, &snapshot);
+                        continue;
+                    }
+                    config.channels = channels;
                     retain_enabled_scopes(&mut viewer_scopes, &config);
                     retain_enabled_metadata(&mut metadata, &config);
                     snapshot = build_snapshot(
