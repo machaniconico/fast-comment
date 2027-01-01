@@ -715,6 +715,7 @@ mod tests {
         for bad in [
             json!({"ui":{"notifySound":true},"obs":{"port":8080}}),
             json!({"tts":{"options":{"bouyomiPath":"bad"}}}),
+            json!({"tts":{"options":{"seikaCtlPath":"bad"}}}),
             json!({"tts":{"options":{"dictionary":[["a","b",false]]}}}),
             json!({"effects":{"rules":[{"keyword":"a","other":false}]}}),
             json!({"mascot":{"characters":{"metan":{"enabled":true}}}}),

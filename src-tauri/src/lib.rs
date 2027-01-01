@@ -791,11 +791,13 @@ impl AppState {
 fn seika_request(app: &AppHandle, intent: Intent) -> SeikaRequest {
     let launcher = app.state::<AppState>().seika_launcher.clone();
     let app = app.clone();
+    let notice_app = app.clone();
     SeikaRequest::new(launcher, intent, move |expected, scope| {
         let state = app.state::<AppState>();
         let saved = state.config.lock().unwrap();
         expected.is_current(&saved, scope)
     })
+    .with_notice(move |hint| emit_tts_notice(&notice_app, "warn", hint))
 }
 
 fn schedule_seika(app: &AppHandle, intent: Option<Intent>) {
@@ -5279,6 +5281,7 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 state.app_cancel.cancel();
                 state.voicevox_launcher.stop();
+                tauri::async_runtime::block_on(state.seika_launcher.shutdown());
                 if let Err(e) = tauri::async_runtime::block_on(state.chatlog.shutdown()) {
                     tracing::error!("終了時のコメントログ保存失敗: {e}");
                 }
@@ -5580,6 +5583,15 @@ mod followup_tests {
         next.tts.options.assistant_seika_path.clear();
         next.tts.options.voiceroid2_path = "  ".into();
         assert!(Intent::saved(&next).is_none());
+        let mut ctl = next.clone();
+        ctl.tts.options.seika_ctl_path = " ctl.exe ".into();
+        assert!(Intent::after_save(&next, &ctl, false).is_some());
+        assert!(Intent::after_save(&next, &ctl, true).is_none());
+        assert!(Intent::after_save(&ctl, &next, false).is_none());
+        next.tts.options.seika_ctl_path = "ctl.exe".into();
+        assert!(Intent::after_save(&ctl, &next, false).is_none());
+        next.tts.options.seika_ctl_path = "other.exe".into();
+        assert!(Intent::after_save(&ctl, &next, false).is_some());
     }
 
     #[test]

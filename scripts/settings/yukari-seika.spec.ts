@@ -89,7 +89,7 @@ async function fixture(page: Page, backend: Backend, enabled = true, seikaConfig
           case 'get_config': return state()
           case 'update_config': {
             const input = structuredClone(args.newConfig)
-            for (const key of ['assistantSeikaPath', 'voiceroid2Path']) {
+            for (const key of ['assistantSeikaPath', 'voiceroid2Path', 'seikaCtlPath']) {
               if (typeof input.tts?.options?.[key] === 'string') input.tts.options[key] = input.tts.options[key].trim()
             }
             Object.assign(config, input)
@@ -518,12 +518,16 @@ test('SEIKA-PATHS local paths stay in the draft until full save', async ({ page 
   const voice = panel.getByLabel('VOICEROID2（VoiceroidEditor.exe）のパス', { exact: true })
   const path = '  C:\\音 声\\' + '長い名前 '.repeat(25) + '\\AssistantSeika.exe  '
   const editor = 'C:\\音声 製品\\VoiceroidEditor.exe'
-  for (const field of [seika, voice]) {
+  const ctl = panel.getByLabel('SeikaCtl.exe のパス', { exact: true })
+  const control = '  C:\\別 フォルダー\\SeikaCtl.exe  '
+  await expect(ctl).toHaveAccessibleDescription(/フルパス.*自動検出.*保存後/)
+  for (const field of [seika, voice, ctl]) {
     await expect(field).toHaveValue('')
     await expect(field).toHaveAccessibleDescription(/空欄のアプリは手動.*保存後/)
   }
   await seika.fill(path)
   await voice.fill(editor)
+  await ctl.fill(control)
   for (const width of [320, 1080]) {
     await page.setViewportSize({ width, height: 820 })
     for (const theme of ['light', 'dark']) {
@@ -535,9 +539,12 @@ test('SEIKA-PATHS local paths stay in the draft until full save', async ({ page 
       await page.keyboard.press('Tab')
       await expect(voice).toBeFocused()
       await expect(voice).toHaveCSS('outline-style', 'solid')
+      await page.keyboard.press('Tab')
+      await expect(ctl).toBeFocused()
+      await expect(ctl).toHaveCSS('outline-style', 'solid')
       const a = (await seika.boundingBox())!
       const b = (await voice.boundingBox())!
-      for (const box of [a, b]) {
+      for (const box of [a, b, (await ctl.boundingBox())!]) {
         expect(box.height).toBeGreaterThanOrEqual(28)
         expect(box.x).toBeGreaterThanOrEqual(0)
         expect(box.x + box.width).toBeLessThanOrEqual(width)
@@ -550,18 +557,21 @@ test('SEIKA-PATHS local paths stay in the draft until full save', async ({ page 
   await resolveProbe(page, 0, { speakers: [] })
   await panel.getByRole('button', { name: /テスト読み上げ|試しに読み上げ|読み上げテスト/ }).click()
   await expect.poll(async () => (await calls(page, 'test_tts')).length).toBe(1)
-  expect(JSON.stringify(await calls(page))).not.toMatch(/assistantSeikaPath|voiceroid2Path|launch_seika/)
+  expect(JSON.stringify(await calls(page))).not.toMatch(/assistantSeikaPath|voiceroid2Path|seikaCtlPath|launch_seika/)
   await cancelButton(page).click()
   await openSettings(page)
   await openEngine(page, 'assistantSeika')
   await expect(seika).toHaveValue('')
   await expect(voice).toHaveValue('')
+  await expect(ctl).toHaveValue('')
   await seika.fill(path)
   await voice.fill(editor)
+  await ctl.fill(control)
   await saveButton(page).click()
   await expect.poll(async () => (await calls(page, 'update_config')).at(-1)?.args.newConfig)
-    .toMatchObject({ tts: { options: { assistantSeikaPath: path, voiceroid2Path: editor } } })
+    .toMatchObject({ tts: { options: { assistantSeikaPath: path, voiceroid2Path: editor, seikaCtlPath: control } } })
   await openEngine(page, 'assistantSeika')
   await expect(seika).toHaveValue(path.trim())
   await expect(voice).toHaveValue(editor)
+  await expect(ctl).toHaveValue(control.trim())
 })

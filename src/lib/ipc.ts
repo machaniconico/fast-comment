@@ -432,6 +432,7 @@ export function probeAssistantSeika(url: string, username: string, password?: st
 export interface TtsOptions {
   assistantSeikaPath?: string;
   voiceroid2Path?: string;
+  seikaCtlPath?: string;
   assistantSeikaUrl: string;
   assistantSeikaUsername: string;
   assistantSeikaEffects: Partial<Record<'speed' | 'volume' | 'pitch' | 'intonation', number | null>>;

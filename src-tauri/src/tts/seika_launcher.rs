@@ -7,17 +7,21 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::time::{sleep_until, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
+const CONTROL_LIMIT: Duration = Duration::from_secs(55);
 const COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Intent {
-    paths: [String; 2],
+    paths: [String; 3],
     origin: String,
     user: Option<String>,
 }
@@ -28,6 +32,7 @@ impl Intent {
         let paths = [
             o.voiceroid2_path.trim().to_owned(),
             o.assistant_seika_path.trim().to_owned(),
+            o.seika_ctl_path.trim().to_owned(),
         ];
         if paths.iter().all(String::is_empty) || !cfg.active_engine(AssistantSeika) {
             return None;
@@ -48,7 +53,11 @@ impl Intent {
         let changed = next
             .paths
             .iter()
-            .zip([&o.voiceroid2_path, &o.assistant_seika_path])
+            .zip([
+                &o.voiceroid2_path,
+                &o.assistant_seika_path,
+                &o.seika_ctl_path,
+            ])
             .any(|(a, b)| !a.is_empty() && a != b.trim());
         (!old.active_engine(AssistantSeika) || changed).then_some(next)
     }
@@ -95,7 +104,6 @@ impl Product {
             Self::Seika => "AssistantSeika",
         }
     }
-    #[cfg(any(windows, test))]
     fn basename(self) -> &'static str {
         match self {
             Self::Voice => "VoiceroidEditor.exe",
@@ -137,6 +145,9 @@ impl Outcome {
 }
 
 trait Processes: Send + Sync {
+    fn control(&self, _: &Path, _: Stage) -> io::Result<Box<dyn ControlProcess>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn supported(&self) -> bool {
         true
     }
@@ -151,7 +162,10 @@ trait Processes: Send + Sync {
         if !valid(&exe) || !exe.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(exe)
+        Ok(self.launch_path(exe))
+    }
+    fn launch_path(&self, exe: PathBuf) -> PathBuf {
+        exe
     }
     fn running(&self, product: Product, path: &Path, exe: &Path) -> io::Result<bool>;
     fn spawn(&self, command: &mut Command) -> io::Result<()> {
@@ -161,6 +175,14 @@ trait Processes: Send + Sync {
 
 struct Native;
 impl Processes for Native {
+    #[cfg(windows)]
+    fn launch_path(&self, exe: PathBuf) -> PathBuf {
+        ctl_windows::launch_path(exe)
+    }
+    #[cfg(windows)]
+    fn control(&self, exe: &Path, stage: Stage) -> io::Result<Box<dyn ControlProcess>> {
+        ctl_windows::start(exe, stage)
+    }
     fn supported(&self) -> bool {
         cfg!(windows)
     }
@@ -314,6 +336,309 @@ mod windows {
 #[cfg(windows)]
 use windows::file_identity;
 
+#[cfg(windows)]
+mod ctl_windows;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    WaitBoot,
+    ProdScan,
+    BootHttp,
+}
+impl Stage {
+    const ALL: [Self; 3] = [Self::WaitBoot, Self::ProdScan, Self::BootHttp];
+    fn args(self) -> &'static str {
+        match self {
+            Self::WaitBoot => "waitboot 20",
+            Self::ProdScan => "prodscan",
+            Self::BootHttp => "boothttp",
+        }
+    }
+    fn limit(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::WaitBoot => 22,
+            Self::ProdScan => 15,
+            Self::BootHttp => 8,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Missing,
+    Invalid,
+    Spawn(Option<i32>),
+    Exit(u32),
+    Timeout,
+    Cancelled,
+    Reap,
+    Http,
+}
+
+#[derive(Default)]
+struct ControlState {
+    finished: Option<Instant>,
+    disabled: bool,
+}
+
+struct ControlRun {
+    intent: Intent,
+    token: CancellationToken,
+    validated: AtomicBool,
+}
+
+// Move the lease into the blocking task before creating a process. Dropping
+// the async caller can request cancellation but cannot unlock a live Job.
+struct Lease {
+    state: tokio::sync::OwnedMutexGuard<ControlState>,
+    launcher: Arc<SeikaLauncher>,
+    attempted: bool,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.attempted {
+            self.state.finished = Some((self.launcher.now)());
+        }
+    }
+}
+
+trait ControlProcess {
+    fn poll(&self) -> io::Result<Option<u32>>;
+    // Must also drain descendants on a normal exit.
+    fn reap(&self) -> io::Result<()>;
+}
+
+impl Request {
+    fn warn_control(&self, stage: Stage, failure: Failure) {
+        let reason = match failure {
+            Failure::Missing => {
+                "同梱版が見つかりません。手動で製品をスキャンし、HTTP を起動してください"
+            }
+            Failure::Invalid => "実行ファイルのフルパスを確認してください",
+            Failure::Spawn(_) => "起動できませんでした",
+            Failure::Exit(_) => "異常終了しました",
+            Failure::Timeout => "制限時間を超えました",
+            Failure::Cancelled => return,
+            Failure::Reap => "終了を確認できないため、自動制御を停止しました",
+            Failure::Http => "HTTP の応答を確認できませんでした",
+        };
+        tracing::warn!(?stage, ?failure, "SeikaCtl");
+        let now = (self.launcher.now)();
+        let mut last = self.launcher.ctl_notice.lock().unwrap();
+        if failure != Failure::Reap && last.is_some_and(|at| now.duration_since(at) < COOLDOWN) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        (self.notify)(format!("SeikaCtl ({}): {reason}。", stage.args()));
+    }
+
+    fn resolve_control(&self) -> Result<PathBuf, Failure> {
+        let os = &self.launcher.os;
+        let mut gui = [None, None];
+        for (slot, path) in gui.iter_mut().zip(&self.intent.paths) {
+            if !path.is_empty() {
+                *slot = Some(os.resolve(Path::new(path)).map_err(|_| Failure::Invalid)?);
+            }
+        }
+        let explicit = &self.intent.paths[2];
+        let exe = if explicit.is_empty() {
+            let parent = gui[1]
+                .as_ref()
+                .and_then(|p| p.parent())
+                .ok_or(Failure::Missing)?;
+            os.resolve(&parent.join("SeikaCtl.exe")).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    Failure::Missing
+                } else {
+                    Failure::Invalid
+                }
+            })?
+        } else {
+            os.resolve(Path::new(explicit))
+                .map_err(|_| Failure::Invalid)?
+        };
+        for path in [Path::new(explicit), exe.as_path()] {
+            if path.file_name().is_some_and(|name| {
+                Product::ALL
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p.basename()))
+            }) {
+                return Err(Failure::Invalid);
+            }
+        }
+        let id = file_identity(&exe).map_err(|_| Failure::Invalid)?;
+        for path in gui.iter().flatten() {
+            if normalized(path) == normalized(&exe)
+                || file_identity(path).map_err(|_| Failure::Invalid)? == id
+            {
+                return Err(Failure::Invalid);
+            }
+        }
+        Ok(exe)
+    }
+
+    fn run_stage(
+        &self,
+        lease: &mut Lease,
+        stage: Stage,
+        run: &ControlRun,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let check = || {
+            if Instant::now() >= deadline {
+                Err(Failure::Timeout)
+            } else if !self.valid(&run.token) {
+                Err(Failure::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let exe = self.resolve_control()?;
+        check()?;
+        run.validated.store(true, Ordering::Relaxed);
+        lease.attempted = true;
+        let process = self
+            .launcher
+            .os
+            .control(&exe, stage)
+            .map_err(|e| Failure::Spawn(e.raw_os_error()))?;
+        let result = loop {
+            if let Err(reason) = check() {
+                break Err(reason);
+            }
+            match process.poll() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Ok(Some(0)) => break Ok(()),
+                Ok(Some(code)) => break Err(Failure::Exit(code)),
+                Err(_) => break Err(Failure::Reap),
+            }
+        };
+        if process.reap().is_err() || result == Err(Failure::Reap) {
+            lease.state.disabled = true;
+            return Err(Failure::Reap);
+        }
+        result
+    }
+
+    // Comments never queue behind an existing supervisor. Reserve the gate
+    // before spawning so shutdown also observes a task that has yet to run.
+    fn start_control(&self, app_cancel: &CancellationToken) -> Option<Arc<ControlRun>> {
+        let Ok(state) = self.launcher.control.clone().try_lock_owned() else {
+            return self
+                .launcher
+                .active_control
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|run| run.intent == self.intent && !run.token.is_cancelled())
+                .cloned();
+        };
+        let mut owner = self.clone();
+        owner.scope = LaunchScope::Background;
+        let run = owner.register_control(&state, app_cancel)?;
+        let control = run.clone();
+        let done = run.token.clone().drop_guard();
+        let deadline = Instant::now() + CONTROL_LIMIT;
+        tokio::spawn(async move {
+            let _done = done;
+            owner.supervise(state, &run, deadline).await;
+        });
+        Some(control)
+    }
+
+    async fn control(&self, cancel: &CancellationToken, deadline: Instant) {
+        let state = tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = self.launcher.stop.cancelled() => return,
+            _ = sleep_until(deadline) => return,
+            state = self.launcher.control.clone().lock_owned() => state,
+        };
+        let Some(run) = self.register_control(&state, cancel) else {
+            return;
+        };
+        let _done = run.token.clone().drop_guard();
+        self.supervise(state, &run, deadline).await;
+    }
+
+    fn register_control(
+        &self,
+        state: &ControlState,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<ControlRun>> {
+        if state.disabled
+            || !self.valid(cancel)
+            || state
+                .finished
+                .is_some_and(|at| (self.launcher.now)().duration_since(at) < COOLDOWN)
+        {
+            return None;
+        }
+        let run = Arc::new(ControlRun {
+            intent: self.intent.clone(),
+            token: cancel.child_token(),
+            validated: AtomicBool::new(false),
+        });
+        // The process gate can stay locked while a cancelled supervisor's job reaps.
+        *self.launcher.active_control.lock().unwrap() = Some(run.clone());
+        Some(run)
+    }
+
+    async fn supervise(
+        &self,
+        state: tokio::sync::OwnedMutexGuard<ControlState>,
+        run: &Arc<ControlRun>,
+        deadline: Instant,
+    ) {
+        let token = &run.token;
+        let sequence = async {
+            let mut lease = Lease {
+                state,
+                launcher: self.launcher.clone(),
+                attempted: false,
+            };
+            for stage in Stage::ALL {
+                if !self.valid(token) || seika::reachable(&self.intent.origin).await {
+                    return;
+                }
+                let request = self.clone();
+                let run = run.clone();
+                let until = deadline.min(Instant::now() + stage.limit());
+                let result = tokio::task::spawn_blocking(move || {
+                    if let Err(reason) = request.run_stage(&mut lease, stage, &run, until) {
+                        request.warn_control(stage, reason);
+                        return None;
+                    }
+                    Some(lease)
+                })
+                .await;
+                let Ok(Some(next)) = result else { return };
+                lease = next;
+            }
+            let until = deadline.min(Instant::now() + Duration::from_secs(4));
+            let probe = async {
+                while self.valid(token) {
+                    if seika::reachable(&self.intent.origin).await {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            if timeout_at(until, probe).await.is_err() {
+                self.warn_control(Stage::BootHttp, Failure::Http);
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => (),
+            _ = self.launcher.stop.cancelled() => (),
+            _ = sequence => (),
+            _ = sleep_until(deadline) => (),
+        }
+    }
+}
+
 type Gate = Mutex<Option<(Instant, bool)>>;
 
 struct RecoveryWindow {
@@ -324,6 +649,10 @@ struct RecoveryWindow {
 
 pub(crate) struct SeikaLauncher {
     os: Arc<dyn Processes>,
+    stop: CancellationToken,
+    control: Arc<tokio::sync::Mutex<ControlState>>,
+    active_control: Mutex<Option<Arc<ControlRun>>>,
+    ctl_notice: Mutex<Option<Instant>>,
     gates: [Gate; 2],
     notices: Mutex<[Option<Instant>; 2]>,
     windows: Mutex<Vec<RecoveryWindow>>,
@@ -333,6 +662,10 @@ impl Default for SeikaLauncher {
     fn default() -> Self {
         Self {
             os: Arc::new(Native),
+            stop: CancellationToken::new(),
+            control: Default::default(),
+            active_control: Default::default(),
+            ctl_notice: Default::default(),
             gates: Default::default(),
             notices: Default::default(),
             windows: Default::default(),
@@ -342,6 +675,11 @@ impl Default for SeikaLauncher {
 }
 
 impl SeikaLauncher {
+    pub(crate) async fn shutdown(&self) {
+        self.stop.cancel();
+        drop(self.control.lock().await);
+    }
+
     fn recovery_deadlines(&self, intent: &Intent, now: Instant) -> Option<(Instant, Instant)> {
         let mut windows = self.windows.lock().unwrap();
         windows.retain(|w| now < w.start + COOLDOWN);
@@ -373,6 +711,7 @@ pub(crate) struct Request {
     intent: Intent,
     current: Arc<dyn Fn(&Intent, LaunchScope) -> bool + Send + Sync>,
     scope: LaunchScope,
+    notify: Arc<dyn Fn(String) + Send + Sync>,
 }
 impl Request {
     pub(crate) fn new(
@@ -385,14 +724,22 @@ impl Request {
             intent,
             current: Arc::new(current),
             scope: LaunchScope::Background,
+            notify: Arc::new(|_| {}),
         }
+    }
+    pub(crate) fn with_notice(mut self, notify: impl Fn(String) + Send + Sync + 'static) -> Self {
+        self.notify = Arc::new(notify);
+        self
     }
     pub(super) fn for_comment(mut self, character: Option<MascotId>) -> Self {
         self.scope = LaunchScope::Comment(character);
         self
     }
     fn valid(&self, cancel: &CancellationToken) -> bool {
-        !cancel.is_cancelled() && (self.current)(&self.intent, self.scope) && !cancel.is_cancelled()
+        !self.launcher.stop.is_cancelled()
+            && !cancel.is_cancelled()
+            && (self.current)(&self.intent, self.scope)
+            && !cancel.is_cancelled()
     }
     fn start(
         &self,
@@ -461,9 +808,14 @@ impl Request {
         (outcome, Some(exe))
     }
 
+    #[cfg(test)]
     async fn ensure(&self, cancel: &CancellationToken, responded: bool) -> [Outcome; 2] {
+        self.gui(cancel, responded).await.0
+    }
+
+    async fn gui(&self, cancel: &CancellationToken, mut responded: bool) -> ([Outcome; 2], bool) {
         if !self.launcher.os.supported() {
-            return [Outcome::Unsupported; 2];
+            return ([Outcome::Unsupported; 2], responded);
         }
         let mut out = [Outcome::NotConfigured; 2];
         let mut previous = None;
@@ -479,6 +831,7 @@ impl Request {
             }
             let reachable =
                 p == Product::Seika && (responded || seika::reachable(&self.intent.origin).await);
+            responded |= reachable;
             let request = self.clone();
             let token = guard.clone();
             (out[i], previous) =
@@ -486,13 +839,21 @@ impl Request {
                     .await
                     .unwrap_or((Outcome::ProcessCheckFailed, None));
         }
-        out
+        (out, responded)
+    }
+
+    fn can_control(&self, results: [Outcome; 2], responded: bool) -> bool {
+        !responded
+            && results
+                .iter()
+                .all(|o| o.viable() || *o == Outcome::NotConfigured)
+            && (!self.intent.paths[1].is_empty() || !self.intent.paths[2].is_empty())
     }
 
     pub(crate) async fn background(&self, cancel: &CancellationToken, notify: impl Fn(String)) {
-        let outcomes = tokio::select! {
+        let (outcomes, responded) = tokio::select! {
             _ = cancel.cancelled() => return,
-            result = self.ensure(cancel, false) => result,
+            result = self.gui(cancel, false) => result,
         };
         if !self.valid(cancel) {
             return;
@@ -510,6 +871,9 @@ impl Request {
                 notify(hint);
             }
         }
+        if self.can_control(outcomes, responded) {
+            self.control(cancel, Instant::now() + CONTROL_LIMIT).await;
+        }
     }
 }
 
@@ -517,6 +881,7 @@ impl Request {
 /// the original start time intact for the next job.
 pub(super) struct Recovery {
     pub request: Option<Request>,
+    pub app_cancel: CancellationToken,
     pub cancel: CancellationToken,
     pub started: bool,
 }
@@ -556,27 +921,50 @@ impl Recovery {
         };
         let mut hint = String::new();
         let recovery = async {
-            let results = request.ensure(&self.cancel, responded).await;
+            let (results, answered) = request.gui(&self.cancel, responded).await;
             for (p, out) in Product::ALL.into_iter().zip(results) {
                 if let Some(s) = out.hint(p) {
                     hint.push_str(&s);
                 }
             }
-            if !results.into_iter().any(Outcome::viable) {
+            let wants_control = request.can_control(results, answered);
+            let control = if wants_control {
+                if !request.valid(&self.cancel) {
+                    return Err(code);
+                }
+                request.start_control(&self.app_cancel)
+            } else if !results.into_iter().any(Outcome::viable)
+                && !(answered
+                    && request.launcher.os.supported()
+                    && !request.intent.paths[2].is_empty())
+            {
                 return Err(code);
-            }
-            while Instant::now() < cutoff {
+            } else {
+                None
+            };
+            let ready = loop {
+                if Instant::now() >= cutoff {
+                    break false;
+                }
                 if !request.valid(&self.cancel) {
                     return Err(code);
                 }
                 let deadline = cutoff.min(Instant::now() + Duration::from_millis(750));
                 match timeout_at(deadline, seika::ready(opt, password, cid)).await {
-                    Ok(Ok(true)) => break,
+                    Ok(Ok(true)) => break true,
                     Ok(Err(e)) if !matches!(e, "unavailable" | "timeout") => return Err(e),
                     _ => sleep_until(cutoff.min(Instant::now() + Duration::from_millis(250))).await,
                 }
-            }
+            };
             if !request.valid(&self.cancel) || Instant::now() >= end {
+                return Err(code);
+            }
+            if !ready && wants_control {
+                if control.is_some_and(|run| {
+                    run.validated.load(Ordering::Relaxed) && !run.token.is_cancelled()
+                }) {
+                    return Ok(super::SpeechOutput::Nothing);
+                }
                 return Err(code);
             }
             // 復旧後の SAVE2 は一時エラーでも再送しない。
@@ -606,6 +994,7 @@ pub(super) mod tests {
 
     #[derive(Default)]
     pub(crate) struct Fake {
+        script: Arc<Script>,
         pub spawns: Mutex<Vec<PathBuf>>,
         pub checks: AtomicUsize,
         indeterminate: AtomicBool,
@@ -613,6 +1002,25 @@ pub(super) mod tests {
         running: AtomicBool,
     }
     impl Processes for Fake {
+        fn control(&self, exe: &Path, stage: Stage) -> io::Result<Box<dyn ControlProcess>> {
+            self.script
+                .calls
+                .lock()
+                .unwrap()
+                .push((exe.to_owned(), stage));
+            let fault = self
+                .script
+                .fault
+                .lock()
+                .unwrap()
+                .filter(|(s, _)| *s == stage)
+                .map(|(_, f)| f);
+            if fault == Some(Fault::Spawn) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            assert!(!self.script.alive.swap(true, SeqCst));
+            Ok(Box::new(MockJob(self.script.clone(), fault)))
+        }
         fn running(&self, _: Product, _: &Path, _: &Path) -> io::Result<bool> {
             self.checks.fetch_add(1, SeqCst);
             if self.indeterminate.load(SeqCst) {
@@ -633,6 +1041,13 @@ pub(super) mod tests {
     }
 
     pub(crate) fn setup(url: &str) -> (tempfile::TempDir, AppConfig, Request, Arc<Fake>) {
+        setup_with_options(url, |_, _| {})
+    }
+
+    pub(crate) fn setup_with_options(
+        url: &str,
+        configure: impl FnOnce(&Path, &mut TtsOptions),
+    ) -> (tempfile::TempDir, AppConfig, Request, Arc<Fake>) {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = AppConfig::default();
         cfg.tts.backend = AssistantSeika;
@@ -647,6 +1062,7 @@ pub(super) mod tests {
         };
         o.voiceroid2_path = path("音 声.EXE");
         o.assistant_seika_path = path("Seika.exe");
+        configure(dir.path(), o);
         let os = Arc::new(Fake::default());
         let launcher = SeikaLauncher {
             os: os.clone(),
@@ -866,5 +1282,371 @@ pub(super) mod tests {
             assert_eq!(out, [Outcome::InvalidPath, Outcome::AlreadyRunning]);
             assert!(os.spawns.lock().unwrap().is_empty());
         }
+    }
+    #[derive(Default)]
+    struct Script {
+        calls: Mutex<Vec<(PathBuf, Stage)>>,
+        fault: Mutex<Option<(Stage, Fault)>>,
+        alive: AtomicBool,
+        reaping: AtomicBool,
+        hold: AtomicBool,
+        lost: AtomicBool,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        Spawn,
+        Exit,
+        Hang,
+    }
+    struct MockJob(Arc<Script>, Option<Fault>);
+    impl ControlProcess for MockJob {
+        fn poll(&self) -> io::Result<Option<u32>> {
+            Ok(match self.1 {
+                Some(Fault::Hang) if self.0.fault.lock().unwrap().is_some() => None,
+                Some(Fault::Exit) => Some(8),
+                _ => Some(0),
+            })
+        }
+        fn reap(&self) -> io::Result<()> {
+            self.0.reaping.store(true, SeqCst);
+            let limit = Instant::now() + Duration::from_secs(5);
+            while self.0.hold.load(SeqCst) && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.0.alive.store(false, SeqCst);
+            if self.0.lost.load(SeqCst) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        }
+    }
+    impl Fake {
+        pub(crate) fn hang_control(&self) {
+            *self.script.fault.lock().unwrap() = Some((Stage::WaitBoot, Fault::Hang));
+        }
+        pub(crate) fn release_control(&self) {
+            *self.script.fault.lock().unwrap() = None;
+        }
+        pub(crate) fn active(&self) -> bool {
+            self.script.alive.load(SeqCst)
+        }
+        pub(crate) fn stages(&self) -> Vec<&'static str> {
+            self.script
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, s)| s.args())
+                .collect()
+        }
+    }
+    pub(crate) fn ctl_only(cfg: &mut AppConfig, request: &mut Request) {
+        let o = &mut cfg.tts.options;
+        o.seika_ctl_path = std::mem::take(&mut o.voiceroid2_path);
+        o.assistant_seika_path.clear();
+        request.intent = Intent::saved(cfg).unwrap();
+    }
+
+    async fn wait_for(f: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !f() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn headers_before_each_stage_and_after_boot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (respond_at, status, count) in [(0, 401, 0), (1, 404, 0), (3, 401, 2), (4, 200, 3)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (dir, _, r, os) = setup(&format!("http://{}", listener.local_addr().unwrap()));
+            std::fs::write(dir.path().join("SeikaCtl.exe"), []).unwrap();
+            let server = tokio::spawn(async move {
+                for n in 0..=respond_at {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let mut req = vec![];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(s.read_u8().await.unwrap());
+                    }
+                    let req = String::from_utf8(req).unwrap();
+                    assert!(req.starts_with("GET /AVATOR2 "));
+                    assert!(!req.to_lowercase().contains("authorization"));
+                    if n == respond_at {
+                        s.write_all(
+                            format!("HTTP/1.1 {status} Status\r\nContent-Length: 0\r\n\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            });
+            r.background(&CancellationToken::new(), |_| panic!()).await;
+            server.await.unwrap();
+            assert_eq!(
+                os.stages(),
+                &["waitboot 20", "prodscan", "boothttp"][..count]
+            );
+            assert_eq!(
+                os.spawns.lock().unwrap().len(),
+                if respond_at == 0 { 1 } else { 2 }
+            );
+            assert_eq!(
+                r.launcher.control.lock().await.finished.is_some(),
+                count > 0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_precedence_no_fallback_or_gui_aliases() {
+        let (dir, mut cfg, mut r, os) = setup("http://127.0.0.1:1");
+        let bundled = dir.path().join("SeikaCtl.exe");
+        cfg.tts.options.seika_ctl_path = "  ".into();
+        r.intent = Intent::saved(&cfg).unwrap();
+        assert_eq!(r.resolve_control(), Err(Failure::Missing));
+        std::fs::write(&bundled, []).unwrap();
+        assert_eq!(
+            r.resolve_control().unwrap(),
+            bundled.canonicalize().unwrap()
+        );
+        let alias = dir.path().join("alias.exe");
+        std::fs::hard_link(&r.intent.paths[0], &alias).unwrap();
+        let folder = dir.path().join("folder.exe");
+        std::fs::create_dir(&folder).unwrap();
+        let cmd = dir.path().join("command.cmd");
+        std::fs::write(&cmd, []).unwrap();
+        let token = CancellationToken::new();
+        for bad in [
+            alias,
+            folder,
+            cmd,
+            PathBuf::from(&r.intent.paths[1]),
+            "relative.exe".into(),
+            dir.path().join("missing.exe"),
+        ] {
+            r.intent.paths[2] = bad.display().to_string();
+            r.background(&token, |_| panic!()).await;
+        }
+        assert!(os.stages().is_empty());
+        assert!(r.launcher.control.lock().await.finished.is_none());
+        let custom = dir.path().join("別 置.ExE");
+        std::fs::write(&custom, []).unwrap();
+        r.intent.paths[2] = custom.display().to_string();
+        *os.script.fault.lock().unwrap() = Some((Stage::WaitBoot, Fault::Exit));
+        r.background(&token, |_| panic!()).await;
+        assert_eq!(
+            os.script.calls.lock().unwrap()[0].0,
+            custom.canonicalize().unwrap()
+        );
+        #[cfg(not(windows))]
+        {
+            let native = Request::new(Arc::default(), r.intent, |_, _| true);
+            native.background(&token, |_| panic!()).await;
+            assert!(native.launcher.control.lock().await.finished.is_none());
+        }
+    }
+
+    #[test]
+    fn control_rejects_gui_names_even_without_gui_paths() {
+        let (dir, mut cfg, mut r, _) = setup("http://127.0.0.1:1");
+        ctl_only(&mut cfg, &mut r);
+        for name in ["VoIcErOiDeDiToR.EXE", "assistantseika.ExE"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, []).unwrap();
+            r.intent.paths[2] = path.display().to_string();
+            assert_eq!(r.resolve_control(), Err(Failure::Invalid));
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_failure_warns_even_immediately_after_another_notice() {
+        let (_dir, mut cfg, mut r, os) = setup("http://127.0.0.1:1");
+        ctl_only(&mut cfg, &mut r);
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let messages = notices.clone();
+        r = r.with_notice(move |hint| messages.lock().unwrap().push(hint));
+        r.warn_control(Stage::WaitBoot, Failure::Missing);
+        os.script.lost.store(true, SeqCst);
+        r.background(&CancellationToken::new(), |_| panic!()).await;
+        assert!(r.launcher.control.lock().await.disabled);
+        let messages = notices.lock().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].contains("自動制御を停止"));
+    }
+
+    #[tokio::test]
+    async fn comment_supervisor_reaps_before_unlock_on_shutdown_disable_or_path_change() {
+        for action in ["shutdown", "disable", "path"] {
+            let (_dir, mut cfg, mut r, os) = setup("http://127.0.0.1:1");
+            ctl_only(&mut cfg, &mut r);
+            let saved = Arc::new(Mutex::new(cfg));
+            let current = saved.clone();
+            r.current =
+                Arc::new(move |intent, scope| intent.is_current(&current.lock().unwrap(), scope));
+            os.hang_control();
+            os.script.hold.store(true, SeqCst);
+            r.clone()
+                .for_comment(None)
+                .start_control(&CancellationToken::new());
+            wait_for(|| os.active()).await;
+            let launcher = r.launcher.clone();
+            let shutdown = tokio::spawn(async move {
+                if action == "shutdown" {
+                    launcher.shutdown().await;
+                }
+            });
+            match action {
+                "disable" => saved.lock().unwrap().tts.backend = TtsBackendKind::None,
+                "path" => saved
+                    .lock()
+                    .unwrap()
+                    .tts
+                    .options
+                    .seika_ctl_path
+                    .push_str(".new"),
+                _ => {}
+            }
+            wait_for(|| os.script.reaping.load(SeqCst)).await;
+            assert!(r.launcher.control.try_lock().is_err());
+            assert!(action != "shutdown" || !shutdown.is_finished());
+            os.script.hold.store(false, SeqCst);
+            shutdown.await.unwrap();
+            drop(r.launcher.control.lock().await);
+            assert!(!os.active());
+            assert_eq!(os.stages(), ["waitboot 20"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_stage_stops_on_failure_and_reaps_on_deadline() {
+        for (i, stage) in Stage::ALL.into_iter().enumerate() {
+            for fault in [Fault::Spawn, Fault::Exit, Fault::Hang] {
+                let (_dir, mut cfg, mut r, os) = setup("http://127.0.0.1:1");
+                ctl_only(&mut cfg, &mut r);
+                *os.script.fault.lock().unwrap() = Some((stage, fault));
+                let token = CancellationToken::new();
+                let job = tokio::spawn(async move {
+                    r.control(&token, Instant::now() + Duration::from_secs(5))
+                        .await;
+                    r
+                });
+                if fault == Fault::Hang {
+                    wait_for(|| os.stages().len() == i + 1 && os.active()).await;
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                }
+                let r = job.await.unwrap();
+                if fault == Fault::Hang {
+                    tokio::time::resume();
+                }
+                assert!(r.launcher.control.lock().await.finished.is_some());
+                assert!(!os.active());
+                assert_eq!(os.stages().len(), i + 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn global_gate_survives_dropped_waiter_and_cools_from_reap() {
+        let (dir, _, mut r, os) = setup("http://127.0.0.1:1");
+        std::fs::write(dir.path().join("SeikaCtl.exe"), []).unwrap();
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let time = clock.clone();
+        Arc::get_mut(&mut r.launcher).unwrap().now = Arc::new(move || *time.lock().unwrap());
+        *os.script.fault.lock().unwrap() = Some((Stage::ProdScan, Fault::Hang));
+        let owner = r.clone();
+        let task = tokio::spawn(async move {
+            owner
+                .background(&CancellationToken::new(), |_| panic!())
+                .await
+        });
+        wait_for(|| os.stages().len() == 2 && os.active()).await;
+        let comment = r.clone().for_comment(None);
+        let cancel = CancellationToken::new();
+        comment.start_control(&cancel);
+        cancel.cancel();
+        assert!(os.active());
+        os.script.reaping.store(false, SeqCst);
+        os.script.hold.store(true, SeqCst);
+        task.abort();
+        let _ = task.await;
+        wait_for(|| os.script.reaping.load(SeqCst)).await;
+        r.intent.origin = "http://127.0.0.1:2".into();
+        r.intent.paths[2] = dir.path().join("SeikaCtl.exe").display().to_string();
+        *clock.lock().unwrap() += COOLDOWN;
+        let next = r.clone();
+        let pending = tokio::spawn(async move {
+            next.background(&CancellationToken::new(), |_| panic!())
+                .await
+        });
+        assert!(r.launcher.control.try_lock().is_err());
+        os.script.hold.store(false, SeqCst);
+        pending.await.unwrap();
+        *clock.lock().unwrap() += Duration::from_millis(29999);
+        r.background(&CancellationToken::new(), |_| panic!()).await;
+        assert_eq!(os.stages(), ["waitboot 20", "prodscan"]);
+        *clock.lock().unwrap() += Duration::from_millis(1);
+        *os.script.fault.lock().unwrap() = Some((Stage::ProdScan, Fault::Exit));
+        r.background(&CancellationToken::new(), |_| panic!()).await;
+        assert_eq!(
+            os.stages(),
+            ["waitboot 20", "prodscan", "waitboot 20", "prodscan"]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidation_shutdown_and_unconfirmed_reap() {
+        for shutdown in [true, false] {
+            let (_dir, mut cfg, mut r, os) = setup("http://127.0.0.1:1");
+            ctl_only(&mut cfg, &mut r);
+            let current = Arc::new(AtomicBool::new(true));
+            let flag = current.clone();
+            r.current = Arc::new(move |_, _| flag.load(SeqCst));
+            os.hang_control();
+            os.script.lost.store(!shutdown, SeqCst);
+            let owner = r.clone();
+            let task = tokio::spawn(async move {
+                owner
+                    .background(&CancellationToken::new(), |_| panic!())
+                    .await
+            });
+            wait_for(|| os.active()).await;
+            if shutdown {
+                r.launcher.shutdown().await;
+            } else {
+                current.store(false, SeqCst);
+            }
+            task.await.unwrap();
+            assert!(!os.active());
+            assert_eq!(r.launcher.control.lock().await.disabled, !shutdown);
+            assert_eq!(os.stages(), ["waitboot 20"]);
+        }
+    }
+    #[tokio::test]
+    async fn missing_control_shares_notice_budget_and_gui_failure_blocks_control() {
+        let (dir, _, mut r, os) = setup("http://127.0.0.1:1");
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let messages = notices.clone();
+        r = r.with_notice(move |hint| messages.lock().unwrap().push(hint));
+        let token = CancellationToken::new();
+        r.background(&token, |_| panic!()).await;
+        r.clone().for_comment(None).start_control(&token);
+        drop(r.launcher.control.lock().await);
+        {
+            let hints = notices.lock().unwrap();
+            assert_eq!(hints.len(), 1);
+            assert!(hints[0].contains("手動"));
+            assert!(!hints[0].contains("127.0.0.1"));
+            assert!(!hints[0].contains(dir.path().to_str().unwrap()));
+        }
+        std::fs::write(dir.path().join("SeikaCtl.exe"), []).unwrap();
+        os.indeterminate.store(true, SeqCst);
+        r.background(&token, |_| {}).await;
+        assert!(os.stages().is_empty());
+        assert!(r.launcher.control.lock().await.finished.is_none());
     }
 }

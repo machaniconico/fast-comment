@@ -441,6 +441,7 @@ pub async fn run_tts_worker<S: Into<WorkerSnapshot>>(
             && !super::is_manual_text(&popped.job.msg);
         let mut recovery = Recovery {
             request: request.map(|request| request.for_comment(character)),
+            app_cancel: cancel.clone(),
             cancel: recovery_cancel,
             started: false,
         };
@@ -784,7 +785,7 @@ mod tests {
         use super::*;
         use crate::tts::{
             queue::TestTarget,
-            seika_launcher::tests::{setup, use_saved_routing, Fake},
+            seika_launcher::tests::{setup, setup_with_options, use_saved_routing, Fake},
             TTS_TEST_MESSAGE_ID,
         };
         use axum::{http::HeaderMap, routing::get};
@@ -948,6 +949,138 @@ mod tests {
             until(|| r.sink.speech.lock().unwrap().len() == 1).await;
             assert_eq!(api.probes.load(SeqCst), 1);
             assert_eq!(api.posts.lock().unwrap().len(), 2);
+            r.stop().await;
+            task.abort();
+        }
+
+        #[tokio::test]
+        async fn missing_seika_ctl_falls_back_once_at_eight_seconds() {
+            for explicit in [false, true] {
+                let (_dir, cfg, mut request, os) =
+                    setup_with_options("http://127.0.0.1:1", |dir, options| {
+                        options.voiceroid2_path.clear();
+                        if explicit {
+                            options.seika_ctl_path = dir.join("missing.exe").display().to_string();
+                        }
+                    });
+                use_saved_routing(&mut request, cfg.clone());
+                let notice = Arc::new(Notify::new());
+                let sent = notice.clone();
+                let r = start_worker(cfg, request.with_notice(move |_| sent.notify_one()));
+                r.push("cold");
+                tokio::time::timeout(Duration::from_secs(5), notice.notified())
+                    .await
+                    .unwrap();
+
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(7)).await;
+                assert!(r.shared.recovery.lock().unwrap().is_some());
+                assert!(r.sink.speech.lock().unwrap().is_empty());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::resume();
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    until(|| r.shared.recovery.lock().unwrap().is_none()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(r.sink.speech.lock().unwrap().len(), 1);
+                assert!(os.stages().is_empty());
+                r.stop().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn cold_comment_expires_at_eight_seconds_while_shared_control_finishes() {
+            for concurrent_background in [false, true] {
+                let (_dir, mut cfg, mut request, os) = setup("http://127.0.0.1:1");
+                crate::tts::seika_launcher::tests::ctl_only(&mut cfg, &mut request);
+                use_saved_routing(&mut request, cfg.clone());
+                os.hang_control();
+                let r = start_worker(cfg, request.clone());
+                r.push("cold");
+                until(|| os.active()).await;
+                let cancel = r.cancel.clone();
+                let background = tokio::spawn(async move {
+                    if concurrent_background {
+                        request.background(&cancel, |_| panic!()).await;
+                    }
+                });
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(7)).await;
+                assert!(r.shared.recovery.lock().unwrap().is_some());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::resume();
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    until(|| r.shared.recovery.lock().unwrap().is_none()),
+                )
+                .await
+                .unwrap();
+                assert!(os.active());
+                assert!(!concurrent_background || !background.is_finished());
+                os.release_control();
+                until(|| os.stages().len() == 3 && !os.active()).await;
+                assert_eq!(os.stages(), ["waitboot 20", "prodscan", "boothttp"]);
+                assert!(r.sink.audio.lock().unwrap().is_empty());
+                assert!(r.sink.speech.lock().unwrap().is_empty());
+                r.stop().await;
+                background.await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn comment_interrupt_stops_playback_but_only_shutdown_stops_control() {
+            for action in ["skip", "clear", "pause", "shutdown"] {
+                let (_dir, mut cfg, mut request, os) = setup("http://127.0.0.1:1");
+                crate::tts::seika_launcher::tests::ctl_only(&mut cfg, &mut request);
+                use_saved_routing(&mut request, cfg.clone());
+                os.hang_control();
+                let r = start_worker(cfg, request);
+                r.push("cold");
+                until(|| os.active()).await;
+                match action {
+                    "skip" => r.shared.skip_current(&*r.sink),
+                    "clear" => r.shared.clear(&*r.sink),
+                    "pause" => r.shared.set_paused(&*r.sink, true),
+                    _ => r.cancel.cancel(),
+                }
+                until(|| r.shared.recovery.lock().unwrap().is_none()).await;
+                if action == "shutdown" {
+                    until(|| !os.active()).await;
+                    assert_eq!(os.stages(), ["waitboot 20"]);
+                } else {
+                    assert!(os.active());
+                    os.release_control();
+                    until(|| os.stages().len() == 3 && !os.active()).await;
+                    assert_eq!(os.stages(), ["waitboot 20", "prodscan", "boothttp"]);
+                }
+                assert!(r.sink.audio.lock().unwrap().is_empty());
+                assert!(r.sink.speech.lock().unwrap().is_empty());
+                r.stop().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn control_only_404_retries_cid_zero_in_fifo_without_cli() {
+            let (url, api, task) = server("ready").await;
+            let (_dir, mut cfg, mut request, os) = setup(&url);
+            crate::tts::seika_launcher::tests::ctl_only(&mut cfg, &mut request);
+            use_saved_routing(&mut request, cfg.clone());
+            let r = start_worker(cfg, request);
+            r.push("first");
+            r.push("second");
+            until(|| r.sink.audio.lock().unwrap().len() == 1).await;
+            until(|| api.posts.lock().unwrap().len() == 4).await;
+            until(|| r.sink.speech.lock().unwrap().len() == 1).await;
+            {
+                let posts = api.posts.lock().unwrap();
+                assert!(posts[0]["talktext"].as_str().unwrap().contains("first"));
+                assert!(posts[2]["talktext"].as_str().unwrap().contains("second"));
+                assert_eq!(posts[0], posts[1]);
+                assert_eq!(posts[2], posts[3]);
+            }
+            assert!(os.stages().is_empty());
             r.stop().await;
             task.abort();
         }

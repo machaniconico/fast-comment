@@ -882,6 +882,8 @@ pub struct TtsOptions {
     pub assistant_seika_path: String,
     #[serde(default)]
     pub voiceroid2_path: String,
+    #[serde(default)]
+    pub seika_ctl_path: String,
     #[serde(default = "crate::tts::seika::legacy_url")]
     pub assistant_seika_url: String,
     #[serde(default = "crate::tts::seika::default_user")]
@@ -1010,6 +1012,7 @@ impl Default for TtsOptions {
             bouyomi_voice: 0,
             assistant_seika_path: String::new(),
             voiceroid2_path: String::new(),
+            seika_ctl_path: String::new(),
             bouyomi_path: String::new(),
             bouyomi_launch_elevated: false,
             voicevox_url: default_voicevox_url(),
@@ -1200,6 +1203,7 @@ impl TtsOptions {
     pub fn normalize(&mut self) {
         self.assistant_seika_path = self.assistant_seika_path.trim().into();
         self.voiceroid2_path = self.voiceroid2_path.trim().into();
+        self.seika_ctl_path = self.seika_ctl_path.trim().into();
         self.master_volume = self.master_volume.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         let p = &mut self.voicevox_params;
         clamp_opt(&mut p.speed_scale, 0.5, 2.0);
@@ -2739,6 +2743,7 @@ mod tests {
                     bouyomi_voice: 2,
                     assistant_seika_path: String::new(),
                     voiceroid2_path: String::new(),
+                    seika_ctl_path: String::new(),
                     bouyomi_path: r"C:\BouyomiChan\BouyomiChan.exe".to_string(),
                     bouyomi_launch_elevated: false,
                     voicevox_url: "http://127.0.0.1:50022".to_string(),
@@ -3937,10 +3942,13 @@ mod tests {
         assert!(o.assistant_seika_path.is_empty() && o.voiceroid2_path.is_empty());
         o.assistant_seika_path = r"  C:\音 声\local.exe  ".into();
         o.voiceroid2_path = "  ".into();
+        assert!(o.seika_ctl_path.is_empty());
+        o.seika_ctl_path = "  音 声.EXE  ".into();
         o.normalize();
         let json = serde_json::to_value(&o).unwrap();
         assert_eq!(json["assistantSeikaPath"], r"C:\音 声\local.exe");
         assert_eq!(json["voiceroid2Path"], "");
+        assert_eq!(json["seikaCtlPath"], "音 声.EXE");
         assert_eq!(serde_json::from_value::<TtsOptions>(json).unwrap(), o);
         assert!(!format!("{o:?}").contains("local.exe"));
     }

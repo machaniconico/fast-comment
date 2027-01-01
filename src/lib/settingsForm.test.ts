@@ -146,10 +146,11 @@ test('SEIKA-PATHS keeps raw local paths in the full candidate only', () => {
     obs: {}, moderation: { ngWords: [], ngUsers: [], highlights: [] },
     tts: { options: {} },
   } as AppConfig;
-  const paths = { assistantSeikaPath: '  C:\\音 声\\AssistantSeika.exe ', voiceroid2Path: '  ' };
+  const paths = { assistantSeikaPath: '  C:\\音 声\\AssistantSeika.exe ', voiceroid2Path: '  ', seikaCtlPath: ' C:\\音 声\\ctl.exe ' };
   const draft = applyPatch(saved, { tts: { options: paths } });
   const candidate = buildSettingsCandidate(draft, hydrateForm(saved));
   assert.equal(candidate.tts.options.assistantSeikaPath, paths.assistantSeikaPath);
+  assert.equal(candidate.tts.options.seikaCtlPath, paths.seikaCtlPath);
   assert.equal(candidate.tts.options.voiceroid2Path, paths.voiceroid2Path);
   assert.deepEqual(projectPreview({ tts: { options: paths } }), {});
   assert.equal(saved.tts.options.assistantSeikaPath, undefined);
