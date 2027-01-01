@@ -1,5 +1,5 @@
 use super::{frame::Frames, voicevox_profile_speaker_id, window_label};
-use crate::config::{AppConfig, MascotId, MascotModelIds, MascotSlotConfig};
+use crate::config::{AppConfig, MascotExpression, MascotId, MascotModelIds, MascotSlotConfig};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{
@@ -15,6 +15,8 @@ pub struct MascotSnapshot {
     pub visible: bool,
     pub always_on_top: bool,
     pub flip_x: bool,
+    pub default_expression: MascotExpression,
+    pub psd_outfit: Option<String>,
     pub expressions_enabled: bool,
     pub expression_epoch: u64,
     pub model_id: Option<String>,
@@ -24,13 +26,15 @@ pub struct MascotSnapshot {
 
 impl MascotSnapshot {
     pub fn from_config(character: MascotId, config: &AppConfig) -> Self {
-        let row = config.mascot.characters[character];
+        let row = &config.mascot.characters[character];
         Self {
             character,
             enabled: row.enabled,
             visible: false,
             always_on_top: row.always_on_top,
             flip_x: row.flip_x,
+            default_expression: row.default_expression,
+            psd_outfit: row.psd_outfit.clone(),
             expressions_enabled: config.mascot.expressions_enabled,
             expression_epoch: 0,
             model_id: config.live2d.model_ids[character].clone(),
@@ -51,6 +55,7 @@ impl MascotSnapshot {
             enabled,
             visible,
             (always_on_top, self.flip_x),
+            None,
             expressions_enabled,
             model_id,
             refresh_assets,
@@ -62,6 +67,7 @@ impl MascotSnapshot {
         enabled: bool,
         visible: bool,
         (always_on_top, flip_x): (bool, bool),
+        slot: Option<&MascotSlotConfig>,
         expressions_enabled: bool,
         model_id: Option<String>,
         refresh_assets: bool,
@@ -74,9 +80,16 @@ impl MascotSnapshot {
         if !redraw
             && self.always_on_top == always_on_top
             && self.flip_x == flip_x
+            && slot.is_none_or(|s| {
+                self.default_expression == s.default_expression && self.psd_outfit == s.psd_outfit
+            })
             && !expressions_changed
         {
             return false;
+        }
+        if let Some(slot) = slot {
+            self.default_expression = slot.default_expression;
+            self.psd_outfit.clone_from(&slot.psd_outfit);
         }
         self.enabled = enabled;
         self.visible = visible;
@@ -98,6 +111,7 @@ impl MascotSnapshot {
             self.enabled,
             self.visible,
             (self.always_on_top, !self.flip_x),
+            None,
             self.expressions_enabled,
             self.model_id.clone(),
             false,
@@ -207,7 +221,7 @@ impl ApplyMode {
     fn toggle_targets(
         &self,
         row: &MascotSnapshot,
-        slot: MascotSlotConfig,
+        slot: &MascotSlotConfig,
         pin: &mut TogglePreview,
         flip: &mut TogglePreview,
     ) -> (Option<bool>, Option<bool>) {
@@ -263,7 +277,7 @@ pub(crate) fn initialize(app: &AppHandle, config: &AppConfig) {
         exiting: false,
     }));
     for id in MascotId::ALL {
-        let slot = config.mascot.characters[id];
+        let slot = &config.mascot.characters[id];
         if slot.enabled && slot.show_on_startup {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -406,7 +420,7 @@ async fn apply(app: &AppHandle, config: &AppConfig, mode: ApplyMode) -> Result<(
     let mut errors = Vec::new();
     for row in rows {
         let id = row.character;
-        let slot = config.mascot.characters[id];
+        let slot = &config.mascot.characters[id];
         let label = window_label(id);
         let window = app.get_webview_window(label);
         let mut visible = row.visible;
@@ -442,6 +456,7 @@ async fn apply(app: &AppHandle, config: &AppConfig, mode: ApplyMode) -> Result<(
             slot.enabled,
             visible,
             (pin, flip),
+            Some(slot),
             config.mascot.expressions_enabled,
             config.live2d.model_ids[id].clone(),
             false,
@@ -566,7 +581,7 @@ mod tests {
     fn explicit_saved_off_preview_applies_first_and_restores_manual_on() {
         let saved = AppConfig::default();
         let id = MascotId::Metan;
-        let off = saved.mascot.characters[id];
+        let off = &saved.mascot.characters[id];
         let mut row = MascotSnapshot::from_config(id, &saved);
         let mut pin = TogglePreview::default();
         let mut flip = TogglePreview::default();
@@ -631,8 +646,8 @@ mod tests {
         let id = MascotId::Metan;
         let mut saved = AppConfig::default();
         saved.mascot.characters.metan.always_on_top = false;
-        let off = saved.mascot.characters[id];
-        let mut on = off;
+        let off = &saved.mascot.characters[id];
+        let mut on = off.clone();
         on.always_on_top = true;
         on.flip_x = true;
         let mut row = MascotSnapshot::from_config(id, &saved);
@@ -645,7 +660,7 @@ mod tests {
             flip_versions: MascotId::ALL.map(|id| (id == MascotId::Metan).then_some(0)),
         };
         assert_eq!(
-            preview.toggle_targets(&row, on, &mut pin.toggle, &mut flip),
+            preview.toggle_targets(&row, &on, &mut pin.toggle, &mut flip),
             (Some(true), Some(true))
         );
         assert_eq!(
@@ -714,6 +729,37 @@ mod tests {
     }
 
     #[test]
+    fn appearance_survives_window_actions_and_asset_refresh() {
+        let mut cfg = AppConfig::default();
+        let mut row = MascotSnapshot::from_config(MascotId::Metan, &cfg);
+        let slot = &mut cfg.mascot.characters.metan;
+        slot.default_expression = MascotExpression::Shy;
+        slot.psd_outfit = Some("A".into());
+        let enabled = row.expressions_enabled;
+        assert!(row.update_view(
+            false,
+            false,
+            (true, false),
+            Some(slot),
+            enabled,
+            None,
+            false
+        ));
+        assert_eq!(
+            (row.state_revision, row.generation, row.expression_epoch),
+            (1, 0, 0)
+        );
+        row.toggle_flip();
+        assert!(row.update(true, true, false, enabled, Some("model".into()), true));
+        assert_eq!(row.default_expression, MascotExpression::Shy);
+        assert_eq!(row.psd_outfit.as_deref(), Some("A"));
+        assert_eq!(
+            (row.state_revision, row.generation, row.expression_epoch),
+            (3, 1, 0)
+        );
+    }
+
+    #[test]
     fn flip_only_advances_the_target_revision() {
         let mut cfg = AppConfig::default();
         cfg.mascot.expressions_enabled = true;
@@ -721,13 +767,13 @@ mod tests {
         let mut rows = MascotId::ALL.map(|id| MascotSnapshot::from_config(id, &cfg));
         let row = &mut rows[1];
         assert!(row.flip_x);
-        assert!(row.update_view(false, false, (true, false), true, None, false));
-        assert!(!row.update_view(false, false, (true, false), true, None, false));
+        assert!(row.update_view(false, false, (true, false), None, true, None, false));
+        assert!(!row.update_view(false, false, (true, false), None, true, None, false));
         assert_eq!(
             (row.state_revision, row.generation, row.expression_epoch),
             (1, 0, 0)
         );
-        assert!(row.update_view(true, true, (false, true), true, Some("a".into()), false));
+        assert!(row.update_view(true, true, (false, true), None, true, Some("a".into()), false));
         assert_eq!((row.state_revision, row.generation), (2, 1));
         for visible in [false, true] {
             assert!(row.update(true, visible, false, true, Some("b".into()), false));
@@ -771,7 +817,7 @@ mod tests {
         let single = serde_json::to_value(row).unwrap();
         assert_eq!(
             single,
-            serde_json::json!({"character":"zundamon","enabled":true,"visible":true,"alwaysOnTop":false,"flipX":false,"expressionsEnabled":true,"expressionEpoch":0,"modelId":"model","stateRevision":2,"generation":1})
+            serde_json::json!({"character":"zundamon","enabled":true,"visible":true,"alwaysOnTop":false,"flipX":false,"defaultExpression":"neutral","psdOutfit":null,"expressionsEnabled":true,"expressionEpoch":0,"modelId":"model","stateRevision":2,"generation":1})
         );
         let main = serde_json::to_value(Overview::new(rows)).unwrap();
         assert_eq!(main["windows"][0], single);

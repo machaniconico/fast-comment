@@ -463,6 +463,9 @@ async fn mascot_rows_survive_legacy_and_current_startup_import_and_staged_zip() 
             });
             expected["live2d"]["modelIds"][missing] = Value::Null;
         }
+        for id in CHARACTERS {
+            expected["mascot"]["characters"][id]["defaultExpression"] = json!("neutral");
+        }
         let check = |value: &Value| {
             assert_eq!(
                 value["mascot"]["characters"],

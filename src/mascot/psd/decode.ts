@@ -1,5 +1,5 @@
 import { initializeCanvas, readPsd, type Layer, type PixelData } from 'ag-psd'
-import { inferPsdRig, parsePsdToolName, resolvePsdVisibleLayers, type PsdLayerManifest } from './rig.ts'
+import { applyPsdOutfitOverride, inferPsdRig, parsePsdToolName, resolvePsdVisibleLayers, type PsdLayerManifest } from './rig.ts'
 import { PSD_EXPRESSIONS } from './expressions.ts'
 
 initializeCanvas(
@@ -7,20 +7,20 @@ initializeCanvas(
   (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }) as ImageData
 )
 
-export function decodePsd(bytes: ArrayBuffer) {
+function readLayers(bytes: ArrayBuffer, metadataOnly: boolean) {
   const header = new DataView(bytes)
-  if (bytes.byteLength < 26 || header.getUint32(0) !== 0x38425053 || header.getUint16(4) !== 1 ||
+  if (bytes.byteLength < 26 || bytes.byteLength > 64 * 1024 * 1024 || header.getUint32(0) !== 0x38425053 || header.getUint16(4) !== 1 ||
       header.getUint16(12) < 3 || header.getUint16(12) > 16) throw new Error('PSD ヘッダが不正です')
   if (header.getUint16(22) !== 8 || header.getUint16(24) !== 3) throw new Error('8 bit RGB の PSD が必要です')
   const w = header.getUint32(18), h = header.getUint32(14)
   if (!w || !h || w > 8192 || h > 8192 || w * h > 32 * 1024 * 1024) throw new Error('PSD の画像サイズが範囲外です')
   const psd = readPsd(bytes, {
-    useImageData: true, skipThumbnail: true, skipCompositeImageData: true, skipLinkedFilesData: true,
+    skipLayerImageData: metadataOnly, useImageData: true, skipThumbnail: true, skipCompositeImageData: true, skipLinkedFilesData: true,
     totalMemoryLimit: 512 * 1024 * 1024
   })
   const manifest: PsdLayerManifest = { canvas: { w, h }, layers: [] }
   const images = new Map<number, PixelData>()
-  function visit(children: Layer[], path: string[], parentId?: number, opacity = 1) {
+  function visit(children: Layer[], path: string[], parentId?: number, opacity = 1, undrawableAncestor = false) {
     let base: number | undefined
     for (const source of children) {
       const id = manifest.layers.length + 1
@@ -29,17 +29,20 @@ export function decodePsd(bytes: ArrayBuffer) {
       const { radio, forced } = parsePsdToolName(name)
       const left = source.left ?? 0, top = source.top ?? 0
       const image = source.imageData
+      const undrawable = undrawableAncestor || (source.clipping === true && base === undefined)
       const layer = {
         id, name, parentId, path: [...path, name], radio, forced, defaultVisible: !source.hidden,
-        bounds: { left, top, width: image?.width ?? 0, height: image?.height ?? 0 },
+        bounds: undrawable ? { left, top, width: 0, height: 0 } : {
+          left, top, width: metadataOnly ? (source.right ?? left) - left : image?.width ?? 0,
+          height: metadataOnly ? (source.bottom ?? top) - top : image?.height ?? 0 },
         opacity: opacity * (source.opacity ?? 1), blendMode: source.blendMode ?? 'normal',
         clippingBase: source.clipping ? base : undefined
       }
       manifest.layers.push({ ...layer, kind: source.children ? 'group' : 'raster' })
-      if (source.children) visit(source.children, layer.path, id, layer.opacity)
+      if (source.children) visit(source.children, layer.path, id, layer.opacity, undrawable)
       else {
         if (!source.clipping) base = id
-        if (!image || !image.width || !image.height || (source.clipping && !base)) continue
+        if (metadataOnly || undrawable || !image || !image.width || !image.height) continue
         const mask = source.mask
         if (mask?.imageData && !mask.disabled) {
           const m = mask.imageData
@@ -58,20 +61,29 @@ export function decodePsd(bytes: ArrayBuffer) {
     }
   }
   visit(psd.children ?? [], [])
+  return { manifest, images }
+}
+
+export function readPsdManifest(bytes: ArrayBuffer): PsdLayerManifest {
+  return readLayers(bytes, true).manifest
+}
+
+export function decodePsd(bytes: ArrayBuffer, psdOutfit?: string | null) {
+  const { manifest, images } = readLayers(bytes, false)
   if (!images.size) throw new Error('描画できる画像レイヤーがありません')
   const rig = inferPsdRig(manifest)
   const frames = new Map<string, number[]>()
-  const used = new Set<number>()
   for (const expression of PSD_EXPRESSIONS) {
     for (const mouthStage of [0, 1, 2] as const) {
       for (const blink of [false, true]) {
         const ids = resolvePsdVisibleLayers(manifest, rig, { mouthStage, blink }, expression)
           .filter(id => images.has(id))
         frames.set(`${expression}:${mouthStage}:${blink}`, ids)
-        for (const id of ids) used.add(id)
       }
     }
   }
+  if (psdOutfit) applyPsdOutfitOverride(manifest, rig, frames, psdOutfit, images)
+  const used = new Set([...frames.values()].flat())
   for (const id of images.keys()) if (!used.has(id)) images.delete(id)
   return { manifest, frames, images }
 }

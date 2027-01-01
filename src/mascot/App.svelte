@@ -18,6 +18,10 @@
   const defaultResizeInset = { right: 6, bottom: 6 };
   let resizeInset = $state.raw(defaultResizeInset);
 
+  let snapshot = $state<MascotSnapshot>();
+  const psdOutfit = $derived(snapshot?.psdOutfit ?? null);
+  const defaultExpression = () => snapshot?.defaultExpression ?? 'neutral';
+
   $effect(() => {
     if (canvas && model) {
       const element = canvas;
@@ -25,7 +29,7 @@
       if (model.kind === 'psd') {
         const character = untrack(() => snapshot?.character);
         const dispose = mountPsdModel(element, model, () => animation,
-          (reason) => { message = reason; }, (inset) => { resizeInset = inset; }, expressionsEnabled, character);
+          (reason) => { message = reason; }, (inset) => { resizeInset = inset; }, expressionsEnabled, character, defaultExpression, psdOutfit);
         return () => {
           resizeInset = defaultResizeInset;
           dispose();
@@ -36,7 +40,7 @@
       element.addEventListener('webglcontextlost', lost);
       element.addEventListener('webglcontextrestored', restored);
       const dispose = mountModel(element, model, rig, () => animation,
-        (reason) => { message = reason; }, (inset) => { resizeInset = inset; }, expressionsEnabled);
+        (reason) => { message = reason; }, (inset) => { resizeInset = inset; }, expressionsEnabled, defaultExpression);
       return () => {
         element.removeEventListener('webglcontextlost', lost);
         element.removeEventListener('webglcontextrestored', restored);
@@ -46,7 +50,6 @@
       };
     }
   });
-  let snapshot = $state<MascotSnapshot>();
   let error = $state('');
   let touchInput = $state(false);
   let touchControls = $state(false);
@@ -62,6 +65,10 @@
       if (!redraw && (next.expressionsEnabled === false || next.expressionEpoch !== snapshot?.expressionEpoch)
         && animation.reaction && animation.reaction.value !== 'nod') {
         animation = { ...animation, reaction: undefined };
+      }
+      if (!redraw && model?.kind === 'psd' && next.psdOutfit !== snapshot?.psdOutfit) {
+        // A failed decode removed the canvas. Recreate it for the new outfit.
+        message = '';
       }
       snapshot = next;
       if (!redraw) return;
