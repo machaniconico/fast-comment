@@ -1813,30 +1813,39 @@ mod tests {
         };
         config.options.voicevox_url = fake.url.clone();
         let msg = message("太郎", "こんにちは");
-        let mut dispatcher = TtsDispatcher::new(config.clone());
-        let mut mascots = MascotConfig::default();
-        mascots.characters[MascotId::Tsumugi].enabled = true;
-        for speaker_id in [Some(0), None] {
-            mascots.characters[MascotId::Tsumugi].voicevox_speaker_id = speaker_id;
+        for (index, (id, standard)) in [
+            (MascotId::Tsumugi, "8"),
+            (MascotId::No7, "29"),
+            (MascotId::Zunko, "107"),
+            (MascotId::Mochiko, "20"),
+            (MascotId::Hau, "10"),
+        ].into_iter().enumerate() {
+            let mut config = config.clone();
+            let mut dispatcher = TtsDispatcher::new(config.clone());
+            let mut mascots = MascotConfig::default();
+            mascots.characters[id].enabled = true;
+            for speaker_id in [Some(0), None] {
+                mascots.characters[id].voicevox_speaker_id = speaker_id;
+                let speech = dispatcher
+                    .speak_for_mascots(&msg, SpeakContext::default(), &mascots, |_| 0)
+                    .await;
+                assert_eq!(speech.character, Some(id));
+                assert!(matches!(speech.output, SpeechOutput::Audio { .. }));
+            }
+
+            mascots.characters[id].voicevox_speaker_id = Some(0);
+            config.options.voicevox_engine = VoicevoxEngineKind::AivisSpeech;
+            dispatcher.update_config(config);
             let speech = dispatcher
                 .speak_for_mascots(&msg, SpeakContext::default(), &mascots, |_| 0)
                 .await;
-            assert_eq!(speech.character, Some(MascotId::Tsumugi));
             assert!(matches!(speech.output, SpeechOutput::Audio { .. }));
-        }
 
-        mascots.characters[MascotId::Tsumugi].voicevox_speaker_id = Some(0);
-        config.options.voicevox_engine = VoicevoxEngineKind::AivisSpeech;
-        dispatcher.update_config(config);
-        let speech = dispatcher
-            .speak_for_mascots(&msg, SpeakContext::default(), &mascots, |_| 0)
-            .await;
-        assert!(matches!(speech.output, SpeechOutput::Audio { .. }));
-
-        let requests = fake.state.lock().unwrap();
-        for (index, expected) in ["0", "8", "1"].into_iter().enumerate() {
-            assert_eq!(requests.queries[index].1, expected);
-            assert_eq!(requests.syntheses[index].0, expected);
+            let requests = fake.state.lock().unwrap();
+            for (offset, expected) in ["0", standard, "1"].into_iter().enumerate() {
+                assert_eq!(requests.queries[index * 3 + offset].1, expected);
+                assert_eq!(requests.syntheses[index * 3 + offset].0, expected);
+            }
         }
     }
 

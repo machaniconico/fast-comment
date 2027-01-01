@@ -36,7 +36,7 @@
   import BackupPanel from './BackupPanel.svelte';
   import SoundEffectsSettings from './SoundEffectsSettings.svelte';
   import DanmakuSettings from './DanmakuSettings.svelte';
-  import { names, slotBackend, usedEngines, type Engine } from '../ttsEngines';
+  import { characters, names, slotBackend, usedEngines, type Engine } from '../ttsEngines';
   import TtsTest from './TtsTest.svelte';
   import { validCid } from '../channelOverrides';
   import SeikaSettings from './SeikaSettings.svelte';
@@ -1508,12 +1508,6 @@
     setTtsBackend('voicevox');
   }
 
-  const characters = [
-    { id: 'zundamon', name: 'ずんだもん', defaultSpeakerId: 3 },
-    { id: 'metan', name: '四国めたん', defaultSpeakerId: 2 },
-    { id: 'tsumugi', name: '春日部つむぎ', defaultSpeakerId: 8 },
-    { id: 'yukari', name: '結月ゆかり' }
-  ] as const;
   const engines = $derived.by(() => usedEngines(config?.tts.backend ?? 'none', config?.mascot.characters));
   const showVoicevox = $derived.by(() => config?.tts.backend !== 'assistantSeika' && config?.tts.backend !== 'bouyomi');
   const showRowVoices = $derived(showVoicevox || engines.has('voicevox'));

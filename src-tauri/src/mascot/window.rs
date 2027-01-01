@@ -133,11 +133,11 @@ impl MascotSnapshot {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Overview {
-    windows: [MascotSnapshot; 4],
+    windows: [MascotSnapshot; MascotId::ALL.len()],
     voicevox_speaker_ids: std::collections::BTreeMap<MascotId, u32>,
 }
 impl Overview {
-    pub(crate) fn new(windows: [MascotSnapshot; 4]) -> Self {
+    pub(crate) fn new(windows: [MascotSnapshot; MascotId::ALL.len()]) -> Self {
         Self {
             windows,
             voicevox_speaker_ids: MascotId::ALL.into_iter()
@@ -193,13 +193,13 @@ struct Pin {
 enum ApplyMode {
     Refresh,
     Preview {
-        pin_versions: [Option<u64>; 4],
-        flip_versions: [Option<u64>; 4],
+        pin_versions: [Option<u64>; MascotId::ALL.len()],
+        flip_versions: [Option<u64>; MascotId::ALL.len()],
     },
     Clear,
     Commit {
-        pin_changed: [bool; 4],
-        flip_changed: [bool; 4],
+        pin_changed: [bool; MascotId::ALL.len()],
+        flip_changed: [bool; MascotId::ALL.len()],
     },
 }
 
@@ -245,10 +245,10 @@ impl ApplyMode {
 }
 
 struct Windows {
-    pins: [Pin; 4],
-    flips: [TogglePreview; 4],
-    rows: [MascotSnapshot; 4],
-    instances: [Option<uuid::Uuid>; 4],
+    pins: [Pin; MascotId::ALL.len()],
+    flips: [TogglePreview; MascotId::ALL.len()],
+    rows: [MascotSnapshot; MascotId::ALL.len()],
+    instances: [Option<uuid::Uuid>; MascotId::ALL.len()],
     exiting: bool,
 }
 type WindowState = Mutex<Windows>;
@@ -256,10 +256,10 @@ type WindowState = Mutex<Windows>;
 pub(crate) fn initialize(app: &AppHandle, config: &AppConfig) {
     app.manage(Arc::new(Frames::default()));
     app.manage(Mutex::new(Windows {
-        pins: [Pin::default(); 4],
-        flips: [TogglePreview::default(); 4],
+        pins: [Pin::default(); MascotId::ALL.len()],
+        flips: [TogglePreview::default(); MascotId::ALL.len()],
         rows: MascotId::ALL.map(|id| MascotSnapshot::from_config(id, config)),
-        instances: [None; 4],
+        instances: [None; MascotId::ALL.len()],
         exiting: false,
     }));
     for id in MascotId::ALL {
@@ -361,8 +361,8 @@ pub(crate) async fn apply_config(app: &AppHandle, config: &AppConfig) -> Result<
 pub(crate) async fn apply_commit(
     app: &AppHandle,
     config: &AppConfig,
-    pin_changed: [bool; 4],
-    flip_changed: [bool; 4],
+    pin_changed: [bool; MascotId::ALL.len()],
+    flip_changed: [bool; MascotId::ALL.len()],
 ) -> Result<(), String> {
     apply(
         app,
@@ -378,8 +378,8 @@ pub(crate) async fn apply_commit(
 pub(crate) async fn apply_preview(
     app: &AppHandle,
     config: &AppConfig,
-    pin_versions: [Option<u64>; 4],
-    flip_versions: [Option<u64>; 4],
+    pin_versions: [Option<u64>; MascotId::ALL.len()],
+    flip_versions: [Option<u64>; MascotId::ALL.len()],
     clear: bool,
 ) -> Result<(), String> {
     apply(
@@ -503,6 +503,10 @@ fn create(
         MascotId::Metan => "四国めたん",
         MascotId::Tsumugi => "春日部つむぎ",
         MascotId::Yukari => "結月ゆかり",
+        MascotId::No7 => "No.7",
+        MascotId::Zunko => "東北ずん子",
+        MascotId::Mochiko => "もち子さん",
+        MascotId::Hau => "雨晴はう",
     };
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("mascot.html".into()))
         .title(format!("fast-comment マスコット（{name}）"))
@@ -568,8 +572,8 @@ mod tests {
         let mut flip = TogglePreview::default();
         row.flip_x = true;
         let preview = ApplyMode::Preview {
-            pin_versions: [None; 4],
-            flip_versions: [None, Some(0), None, None],
+            pin_versions: [None; MascotId::ALL.len()],
+            flip_versions: MascotId::ALL.map(|id| (id == MascotId::Metan).then_some(0)),
         };
         assert_eq!(
             preview.toggle_targets(&row, off, &mut pin, &mut flip),
@@ -637,8 +641,8 @@ mod tests {
         row.always_on_top = true;
         row.flip_x = true;
         let preview = ApplyMode::Preview {
-            pin_versions: [None, Some(0), None, None],
-            flip_versions: [None, Some(0), None, None],
+            pin_versions: MascotId::ALL.map(|id| (id == MascotId::Metan).then_some(0)),
+            flip_versions: MascotId::ALL.map(|id| (id == MascotId::Metan).then_some(0)),
         };
         assert_eq!(
             preview.toggle_targets(&row, on, &mut pin.toggle, &mut flip),
@@ -652,8 +656,8 @@ mod tests {
         row.flip_x = false;
 
         let commit = ApplyMode::Commit {
-            pin_changed: [false; 4],
-            flip_changed: [false; 4],
+            pin_changed: [false; MascotId::ALL.len()],
+            flip_changed: [false; MascotId::ALL.len()],
         };
         assert_eq!(
             commit.toggle_targets(&row, off, &mut pin.toggle, &mut flip),
@@ -729,7 +733,7 @@ mod tests {
             assert!(row.update(true, visible, false, true, Some("b".into()), false));
             assert!(row.flip_x);
         }
-        assert_eq!(rows.map(|r| r.state_revision), [0, 4, 0, 0]);
+        assert_eq!(rows.map(|r| r.state_revision), MascotId::ALL.map(|id| if id == MascotId::Metan { 4 } else { 0 }));
     }
 
     #[test]
@@ -771,11 +775,16 @@ mod tests {
         );
         let main = serde_json::to_value(Overview::new(rows)).unwrap();
         assert_eq!(main["windows"][0], single);
-        assert_eq!(main["windows"][1]["character"], "metan");
-        assert_eq!(main["windows"][2]["character"], "tsumugi");
+        assert_eq!(main["windows"].as_array().unwrap().len(), MascotId::ALL.len());
+        for (index, id) in MascotId::ALL.into_iter().enumerate() {
+            assert_eq!(main["windows"][index]["character"], id.key());
+        }
         assert_eq!(
             main["voicevoxSpeakerIds"],
-            serde_json::json!({"zundamon":3,"metan":2,"tsumugi":8})
+            serde_json::json!({
+                "zundamon":3, "metan":2, "tsumugi":8, "no7":29,
+                "zunko":107, "mochiko":20, "hau":10
+            })
         );
     }
 }

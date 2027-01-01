@@ -198,11 +198,15 @@ const applyTsumugiPreset = (manifest: PsdLayerManifest, rig: PsdRig): PsdRig => 
   }
 }
 
-export const applyPsdRigPreset = (manifest: PsdLayerManifest, rig: PsdRig): PsdRig => {
+export const applyPsdRigPreset = (manifest: PsdLayerManifest, rig: PsdRig, full = manifest): PsdRig => {
   if (detectSakamotoZundamonV3(manifest)) return applyZundamonPreset(manifest, rig)
   if (detectSakamotoTsumugi(manifest)) return applyTsumugiPreset(manifest, rig)
   const parts = yukariParts(manifest)
   if (parts) return applyYukariPreset(manifest, rig, parts)
+  // Only exact path presets may reach into otherwise hidden folders.
+  for (const preset of portraitPresets) {
+    if (matchesPortrait(full, preset)) return applyPortrait(full, rig, preset)
+  }
   return rig
 }
 
@@ -310,5 +314,168 @@ function applyYukariPreset({ layers }: PsdLayerManifest, rig: PsdRig, parts: Non
   return { ...rig, selections,
     mouth: { group: mouth, closed: slot('にっこり'), half: slot('笑い（口開け小）') ?? slot('にっこり'), open: slot('笑い（口開け大）') },
     eyes: { group: eyes, closed: child(eyes, '閉じ目')?.id ?? null, requireSelection: true }
+  }
+}
+
+// Exact PSDTool names, including prefixes and full-width spaces.
+type PortraitPose = [brow: string, eye: string | [white: string, pupil: string], mouth: string]
+interface Portrait {
+  groups: string[]
+  rasters: string[]
+  brow: string
+  eyes: string
+  mouth: string
+  speech: [half: string, open: string]
+  blink: string
+  closedShapes?: string[]
+  poses: Record<PsdExpression, PortraitPose>
+}
+
+const no7: Portrait = {
+  groups: ['眉'], rasters: ['体/頭と胴体', '目/*瞬き1', '口/*口パク5'],
+  brow: '眉', eyes: '目', mouth: '口',
+  speech: ['*口パク3', '*口パク1'], blink: '*瞬き5', closedShapes: ['*＞＜', '*ニコッ'],
+  poses: {
+    neutral: ['*通常', '*瞬き1', '*口パク5'],
+    happy: ['*通常', '*ニコッ', '*にこっ'],
+    thinking: ['*おや？', '*上見てる', '*ふむ'],
+    laugh: ['*上げ眉', '*＞＜', '*にぱっ'],
+    surprised: ['*上げ眉', '*丸目', '*ポカン'],
+    sad: ['*困り', '*涙目', '*─'],
+    worried: ['*困り', '*しょんぼり', '*ふにゃ'],
+    angry: ['*怒り', '*おこ', '*ぷんぷん'],
+    shy: ['*困り', '*あっち見1', '*にんまり'],
+  }
+}
+
+const zunko: Portrait = {
+  groups: ['!右腕', '!左腕'], rasters: ['!体', '!ほっぺ/*ほっぺ基本', '!眉/*普通眉', '!目/*基本', '!口/*ほほえみ'],
+  brow: '!眉', eyes: '!目', mouth: '!口',
+  speech: ['*お', '*あはー'], blink: '*閉じ目',
+  poses: {
+    neutral: ['*普通眉', '*基本', '*ほほえみ'],
+    happy: ['*上がり眉', '*にっこり', '*ほほえみ'],
+    thinking: ['*普通眉', '*上むき', '*んむ'],
+    laugh: ['*上がり眉', '*><', '*あは'],
+    surprised: ['*上がり眉', '*〇〇', '*おおー'],
+    sad: ['*困り眉', '*目そらし', '*ん'],
+    worried: ['*困り眉', '*目そらし', '*えあー'],
+    angry: ['*怒り眉', '*ジト目', '*んむ'],
+    shy: ['*困り眉', '*目そらし', '*ほほえみ'],
+  }
+}
+
+const mochiko: Portrait = {
+  groups: ['服装/ノーマル', '尻尾'], rasters: ['顔/眉毛/*喜', '顔/目/*喜楽', '顔/口/*ニコ'],
+  brow: '顔/眉毛', eyes: '顔/目', mouth: '顔/口',
+  speech: ['*ほ', '*笑顔　わはー'], blink: '*閉じ', closedShapes: ['*＞＜', '*スマイル'],
+  poses: {
+    neutral: ['*喜', '*喜楽', '*ニコ'],
+    happy: ['*楽', '*スマイル', '*にんまり'],
+    thinking: ['*喜', '*あっち', '*むむむ'],
+    laugh: ['*楽', '*＞＜', '*笑顔　わはー'],
+    surprised: ['*ツッコミ', '*びっくり', '*びっくり'],
+    sad: ['*哀', '*◯◯涙', '*ぼー'],
+    worried: ['*哀', '*ぐるぐる', '*あわわ'],
+    angry: ['*怒', '*喜楽', '*ぐぬぬ'],
+    shy: ['*哀', '*あっち', '*ニコ'],
+  }
+}
+
+const hau: Portrait = {
+  groups: [], rasters: ['*標準防護具/!基本', '!眉/*普通', '!口/*ほほえみ',
+    '!目/*目セット/*基本白目', '!目/*目セット/!黒目/*基本2'],
+  brow: '!眉', eyes: '!目', mouth: '!口',
+  speech: ['*お', '*わあー'], blink: '*閉じ',
+  poses: {
+    neutral: ['*普通', ['*基本白目', '*基本2'], '*ほほえみ'],
+    happy: ['*普通', '*にっこり', '*えへ'],
+    thinking: ['*普通', ['*基本白目', '*目そらし1'], '*ん'],
+    laugh: ['*普通', '*><', '*わあー'],
+    surprised: ['*普通', ['*見開き白目', '*カメラ目線1'], '*おわー'],
+    sad: ['*こまり', ['*基本白目', '*目そらし2'], '*む'],
+    worried: ['*こまり', ['*基本白目', '*ぐるぐる'], '*うへえー'],
+    angry: ['*おこ', ['*基本白目', '*カメラ目線1'], '*むくー'],
+    shy: ['*こまり', '*なごみ', '*えへ'],
+  }
+}
+
+
+const portraitPresets = [no7, zunko, mochiko, hau]
+
+// Resolve from the root, verifying every parent and the leaf type. A path
+// string in the manifest alone cannot distinguish a group from a raster.
+function part({ layers }: PsdLayerManifest, path: string, kind: ManifestLayer['kind'] = 'raster') {
+  const parts = path.split('/')
+  let parentId: number | undefined
+  for (const [i, name] of parts.entries()) {
+    const type = i === parts.length - 1 ? kind : 'group'
+    const hit = layers.find(l => l.parentId === parentId && l.kind === type && l.name === name)
+    if (!hit) return null
+    parentId = hit.id
+  }
+  return parentId ?? null
+}
+
+function matchesPortrait(manifest: PsdLayerManifest, preset: Portrait) {
+  return preset.groups.every(path => part(manifest, path, 'group') !== null) &&
+    preset.rasters.every(path => part(manifest, path) !== null)
+}
+
+export const detectNo7 = (m: PsdLayerManifest) => matchesPortrait(m, no7)
+export const detectZunko = (m: PsdLayerManifest) => matchesPortrait(m, zunko)
+export const detectMochiko = (m: PsdLayerManifest) => matchesPortrait(m, mochiko)
+export const detectHau = (m: PsdLayerManifest) => matchesPortrait(m, hau)
+
+function applyPortrait(manifest: PsdLayerManifest, rig: PsdRig, preset: Portrait): PsdRig {
+  const { layers } = manifest
+  const byId = new Map(layers.map(l => [l.id, l]))
+  const group = (path: string) => part(manifest, path, 'group')
+  const raster = (path: string) => part(manifest, path)
+  const { brow, eyes, mouth, poses } = preset
+  const controlled = [group(brow), group(eyes), group(mouth)]
+  const hidden = new Set<number | null>()
+  if (preset === zunko) {
+    controlled.push(group('!ほっぺ'))
+    hidden.add(raster('涙'))
+    hidden.add(raster('汗'))
+  }
+  if (preset === mochiko) controlled.push(group('顔/表情'))
+  if (preset === hau) hidden.add(raster('マスクとアイシールド'))
+  const base = layers.filter(l => l.kind === 'raster' && !hidden.has(l.id) && isEffectivelyVisible(l, byId) &&
+    !controlled.some(id => id !== null && isDescendantOf(l, id, byId))).map(l => l.id)
+
+  const [normalBrow, normalEye, normalMouth] = poses.neutral
+  const slot = (name: string) => raster(mouth + '/' + name)
+  const closed = slot(normalMouth)
+  const eyeIds = (eye: PortraitPose[1]) => typeof eye === 'string'
+    ? [raster(eyes + '/' + eye)]
+    : [raster(eyes + '/*目セット/' + eye[0]), raster(eyes + '/*目セット/!黒目/' + eye[1])]
+  const selections = {} as PsdSelections
+  for (const expression of PSD_EXPRESSIONS) {
+    const [b, e, m] = poses[expression]
+    const selected = eyeIds(e)
+    const ids = [
+      ...base,
+      raster(brow + '/' + b) ?? raster(brow + '/' + normalBrow),
+      ...(selected.includes(null) ? eyeIds(normalEye) : selected),
+      slot(m) ?? closed
+    ]
+    if (preset === zunko) {
+      ids.push((expression === 'shy' ? raster('!ほっぺ/*赤面') : null) ?? raster('!ほっぺ/*ほっぺ基本'))
+      if (expression === 'sad') ids.push(raster('涙'))
+      if (expression === 'worried') ids.push(raster('汗'))
+    }
+    if (preset === mochiko) {
+      if (expression === 'shy') ids.push(raster('顔/表情/*赤面'))
+      if (expression === 'sad') ids.push(raster('顔/表情/*涙'))
+    }
+    selections[expression] = ids.filter(id => id !== null)
+  }
+  return {
+    ...rig, selections,
+    mouth: { group: group(mouth), closed, half: slot(preset.speech[0]) ?? closed, open: slot(preset.speech[1]) ?? closed },
+    eyes: { group: group(eyes), closed: raster(eyes + '/' + preset.blink),
+      closedShapes: preset.closedShapes?.map(name => raster(eyes + '/' + name)).filter(id => id !== null) }
   }
 }

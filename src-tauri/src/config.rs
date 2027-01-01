@@ -1590,10 +1590,30 @@ pub enum MascotId {
     Metan,
     Tsumugi,
     Yukari,
+    No7,
+    Zunko,
+    Mochiko,
+    Hau,
 }
 
 impl MascotId {
-    pub const ALL: [Self; 4] = [Self::Zundamon, Self::Metan, Self::Tsumugi, Self::Yukari];
+    pub const ALL: [Self; 8] = [
+        Self::Zundamon, Self::Metan, Self::Tsumugi, Self::Yukari,
+        Self::No7, Self::Zunko, Self::Mochiko, Self::Hau,
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Zundamon => "zundamon",
+            Self::Metan => "metan",
+            Self::Tsumugi => "tsumugi",
+            Self::Yukari => "yukari",
+            Self::No7 => "no7",
+            Self::Zunko => "zunko",
+            Self::Mochiko => "mochiko",
+            Self::Hau => "hau",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1691,6 +1711,10 @@ pub struct MascotCharacters {
     pub metan: MascotSlotConfig,
     pub tsumugi: MascotSlotConfig,
     pub yukari: MascotSlotConfig,
+    pub no7: MascotSlotConfig,
+    pub zunko: MascotSlotConfig,
+    pub mochiko: MascotSlotConfig,
+    pub hau: MascotSlotConfig,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1710,6 +1734,14 @@ pub struct MascotModelIds {
     pub tsumugi: Option<String>,
     #[serde(deserialize_with = "deserialize_live2d_model_id")]
     pub yukari: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub no7: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub zunko: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub mochiko: Option<String>,
+    #[serde(deserialize_with = "deserialize_live2d_model_id")]
+    pub hau: Option<String>,
 }
 
 macro_rules! mascot_index {
@@ -1722,6 +1754,10 @@ macro_rules! mascot_index {
                     MascotId::Metan => &self.metan,
                     MascotId::Tsumugi => &self.tsumugi,
                     MascotId::Yukari => &self.yukari,
+                    MascotId::No7 => &self.no7,
+                    MascotId::Zunko => &self.zunko,
+                    MascotId::Mochiko => &self.mochiko,
+                    MascotId::Hau => &self.hau,
                 }
             }
         }
@@ -1732,6 +1768,10 @@ macro_rules! mascot_index {
                     MascotId::Metan => &mut self.metan,
                     MascotId::Tsumugi => &mut self.tsumugi,
                     MascotId::Yukari => &mut self.yukari,
+                    MascotId::No7 => &mut self.no7,
+                    MascotId::Zunko => &mut self.zunko,
+                    MascotId::Mochiko => &mut self.mochiko,
+                    MascotId::Hau => &mut self.hau,
                 }
             }
         }
@@ -1838,7 +1878,7 @@ impl AppConfig {
             }
         }
         let mascot = &value["mascot"];
-        for key in ["zundamon", "metan", "tsumugi", "yukari"] {
+        for key in MascotId::ALL.map(MascotId::key) {
             if mascot["characters"]
                 .get(key)
                 .is_some_and(|v| !v.is_object())
@@ -3295,7 +3335,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
             assert!(MascotId::ALL.iter().all(|&id| !config.mascot.characters[id].flip_x));
         }
-        for key in ["zundamon", "metan", "tsumugi"] {
+        for key in MascotId::ALL.map(MascotId::key) {
             for bad in [serde_json::json!("true"), serde_json::Value::Null] {
                 let error = AppConfig::from_config_update(serde_json::json!({
                     "mascot": {"characters": {(key): {"flipX": bad}}}
@@ -3366,6 +3406,24 @@ mod tests {
         let saved = serde_json::to_value(&config).unwrap();
         assert_eq!(saved["mascot"]["expressionsEnabled"], false);
         assert_eq!(AppConfig::from_config_update(saved).unwrap(), config);
+    }
+
+    #[test]
+    fn mascot_keys_match_serde_and_indexing() {
+        let mut cfg = AppConfig::default();
+        for (index, id) in MascotId::ALL.into_iter().enumerate() {
+            assert_eq!(serde_json::to_value(id).unwrap(), id.key());
+            cfg.mascot.characters[id].enabled = true;
+            cfg.live2d.model_ids[id] = Some(uuid::Uuid::from_u128(index as u128).to_string());
+        }
+        let saved = serde_json::to_value(&cfg).unwrap();
+        for id in MascotId::ALL {
+            let row = &saved["mascot"]["characters"][id.key()];
+            assert_eq!(row["enabled"], true);
+            assert!(row.get("ttsBackend").is_none() && row.get("voicevoxSpeakerId").is_none());
+            assert_eq!(saved["live2d"]["modelIds"][id.key()], cfg.live2d.model_ids[id].as_deref().unwrap());
+        }
+        assert_eq!(serde_json::from_value::<AppConfig>(saved).unwrap(), cfg);
     }
 
     #[test]
@@ -4479,7 +4537,7 @@ impl AppConfig {
             }
             Ok(())
         };
-        for id in ["zundamon", "metan", "tsumugi", "yukari"] {
+        for id in MascotId::ALL.map(MascotId::key) {
             if let Some(row) = data
                 .pointer_mut(&format!("/mascot/characters/{id}"))
                 .and_then(Value::as_object_mut)

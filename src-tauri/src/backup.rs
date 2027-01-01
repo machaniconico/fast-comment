@@ -738,7 +738,8 @@ fn fixed_config_value(path: &[&str], value: &str) -> bool {
             "assistantSeika" | "bouyomi" | "voicevox" | "webSpeech" | "none"
         ),
         ["tts", "options", "voicevoxEngine"] => matches!(value, "voicevox" | "aivisSpeech"),
-        ["mascot", "characters", "zundamon" | "metan" | "tsumugi" | "yukari", "ttsBackend"] =>
+        ["mascot", "characters", id, "ttsBackend"]
+            if crate::config::MascotId::ALL.iter().any(|slot| slot.key() == *id) =>
             matches!(value, "assistantSeika" | "bouyomi" | "voicevox" | "webSpeech"),
         ["mascot", "repeatMode"] => matches!(value, "random" | "avoidConsecutive"),
         ["mascot", "reactionMode"] => matches!(value, "allVisible" | "speakerOnly"),
@@ -1807,7 +1808,7 @@ mod tests {
     #[test]
     fn seika_password_collision_preserves_fixed_values_in_export_and_backup() {
         for password in ["bouyomi", "random", "x", "speakerOnly", "aivisSpeech"] {
-            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            let mut cfg: AppConfig = serde_json::from_value(serde_json::json!({
                 "credentials": {"assistantSeikaPassword": password},
                 "channels": [{"platform": "x", "identifier": "broadcast"}],
                 "tts": {"backend": "bouyomi", "options": {
@@ -1817,6 +1818,9 @@ mod tests {
                 "youtubeOverrides": {"paths": {"backend": format!("prefix-{password}-suffix")}}
             }))
             .unwrap();
+            for id in crate::config::MascotId::ALL {
+                cfg.mascot.characters[id].tts_backend = Some(crate::config::TtsBackendKind::Bouyomi);
+            }
             let imported = parse_import(export_config(&cfg).unwrap()).unwrap();
             let dir = tempfile::tempdir().unwrap();
             let json = serde_json::to_string(&cfg).unwrap();
@@ -1828,6 +1832,7 @@ mod tests {
             for portable in [imported, backed_up] {
                 assert_eq!(portable.tts.backend, crate::config::TtsBackendKind::Bouyomi);
                 assert_eq!(portable.channels[0].platform, cfg.channels[0].platform);
+                assert_eq!(portable.mascot.characters, cfg.mascot.characters);
                 assert_eq!(portable.mascot.repeat_mode, cfg.mascot.repeat_mode);
                 assert_eq!(portable.mascot.reaction_mode, cfg.mascot.reaction_mode);
                 assert_eq!(

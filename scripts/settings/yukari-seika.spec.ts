@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
-const names = ['ずんだもん', '四国めたん', '春日部つむぎ', '結月ゆかり']
-const chars = ['zundamon', 'metan', 'tsumugi', 'yukari'] as const
+const names = ['ずんだもん', '四国めたん', '春日部つむぎ', '結月ゆかり', 'No.7', '東北ずん子', 'もち子さん', '雨晴はう']
+const chars = ['zundamon', 'metan', 'tsumugi', 'yukari', 'no7', 'zunko', 'mochiko', 'hau'] as const
 const credential = 'acceptance-only: password '
 const model = 'e965d07b-3775-45ee-ab47-78670d6e5f75'
 const backendLabels = { voicevox: /VOICEVOX/, bouyomi: /棒読みちゃん/, assistantSeika: /AssistantSeika/, webSpeech: /Web Speech/, none: /なし|無効/ }
@@ -31,7 +31,7 @@ async function fixture(page: Page, backend: Backend, enabled = true, seikaConfig
       enabled: character === 'yukari' && enabled,
       alwaysOnTop: true, flipX: false, showOnStartup: false,
     }])) },
-    live2d: { modelIds: { zundamon: null, metan: null, tsumugi: null, yukari: null } },
+    live2d: { modelIds: { zundamon: null, metan: null, tsumugi: null, yukari: null, no7: null, zunko: null, mochiko: null, hau: null } },
     channels: [{ key: 'youtube:fixture', platform: 'youtube', title: '受け入れ配信枠',
       overrides: { ttsVoice: { voicevoxSpeaker: 8, bouyomiVoice: 3, assistantSeikaCid: 0 } } }],
   }
@@ -104,7 +104,7 @@ async function fixture(page: Page, backend: Backend, enabled = true, seikaConfig
             return { epoch, seq, revision, appliedPatch: {}, warnings: [] }
           case 'probe_assistant_seika': return new Promise((resolve, reject) => probes.push({ resolve, reject }))
           case 'probe_tts_engine': return { version: 'fixture', speakers: [{ id: 8, name: 'fixture VOICEVOX' }] }
-          case 'mascot_snapshot': return { windows: chars.map(snapshot), voicevoxSpeakerIds: { zundamon: 3, metan: 2, tsumugi: 8 } }
+          case 'mascot_snapshot': return { windows: chars.map(snapshot), voicevoxSpeakerIds: { zundamon: 3, metan: 2, tsumugi: 8, no7: 29, zunko: 107, mochiko: 20, hau: 10 } }
           case 'mascot_set_enabled': {
             const character = args.character as typeof chars[number]
             config.mascot.characters[character].enabled = args.enabled
@@ -266,8 +266,8 @@ test('settings_roundtrips_seika_drafts_without_serializing_the_password', async 
       await openEngine(page, 'assistantSeika')
     }
     await cid(page).first().fill('')
-    await page.getByLabel(/左右反転/).last().check()
-    await page.getByLabel(/最前面/).last().uncheck()
+    await page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/左右反転/).check()
+    await page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/最前面/).uncheck()
     await probeButton(page).click()
     await expect.poll(async () => (await calls(page, 'probe_assistant_seika')).at(-1)?.args.password).toBe(credential)
     const request = (await calls(page, 'probe_assistant_seika')).length - 1
@@ -280,7 +280,7 @@ test('settings_roundtrips_seika_drafts_without_serializing_the_password', async 
     await openEngine(page, 'assistantSeika')
     await expect(password(page)).toHaveValue('')
     await expect(cid(page).first()).toHaveValue('0')
-    await expect(page.getByLabel(/左右反転/).last()).not.toBeChecked()
+    await expect(page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/左右反転/)).not.toBeChecked()
     if (backend === 'bouyomi') {
       await openEngine(page, 'bouyomi')
       await expect(bouyomiVoice(page)).toHaveValue('3')
@@ -360,8 +360,8 @@ test('settings_yukari_preview_cancel_and_scoped_commits', async ({ page }) => {
   await page.locator('#settings-mascot #model-yukari').selectOption(model)
   await expect.poll(async () => (await calls(page, 'mascot_set_enabled')).at(-1)?.args).toEqual({ character: 'yukari', enabled: true })
   await expect.poll(async () => (await calls(page, 'live2d_select_model')).at(-1)?.args).toEqual({ character: 'yukari', modelId: model })
-  await page.getByLabel(/最前面/).last().uncheck()
-  await page.getByLabel(/左右反転/).last().check()
+  await page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/最前面/).uncheck()
+  await page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/左右反転/).check()
   await expect(setupDialog(page).getByLabel('AssistantSeika.exe のパス')).toBeVisible()
   await expect(setupDialog(page).getByLabel('VOICEROID2（VoiceroidEditor.exe）のパス')).toBeVisible()
   await cid(setupDialog(page)).last().fill('19')
@@ -375,9 +375,9 @@ test('settings_yukari_preview_cancel_and_scoped_commits', async ({ page }) => {
   await expect.poll(async () => (await calls(page, 'clear_config_preview')).length).toBeGreaterThan(0)
   await openSettings(page)
   await expect(row.getByRole('checkbox', { name: /有効|ON/ })).toBeChecked()
-  await expect(page.getByText(/結月ゆかり PSD fixture/).last()).toBeVisible()
-  await expect(page.getByLabel(/最前面/).last()).toBeChecked()
-  await expect(page.getByLabel(/左右反転/).last()).not.toBeChecked()
+  await expect(row.getByText('結月ゆかり PSD fixture', { exact: true })).toBeVisible()
+  await expect(page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/最前面/)).toBeChecked()
+  await expect(page.getByRole('group', { name: '結月ゆかり', exact: true }).getByLabel(/左右反転/)).not.toBeChecked()
   await expect(page.getByRole('combobox', { name: /バックエンド|読み上げ方式/ })).toHaveValue('voicevox')
 })
 
@@ -574,4 +574,29 @@ test('SEIKA-PATHS local paths stay in the draft until full save', async ({ page 
   await expect(seika).toHaveValue(path.trim())
   await expect(voice).toHaveValue(editor)
   await expect(ctl).toHaveValue(control.trim())
+})
+
+test('new mascot model selections survive preview cancellation independently', async ({ page }) => {
+  await fixture(page, 'voicevox', false)
+  await openSettings(page)
+  for (const character of chars.slice(4)) {
+    const row = page.getByRole('group', { name: names[chars.indexOf(character)], exact: true })
+    await row.getByLabel(/を有効にする/).check()
+    await row.locator('select').selectOption(model)
+    await expect.poll(async () => (await calls(page, 'live2d_select_model')).at(-1)?.args).toEqual({ character, modelId: model })
+    await row.getByLabel(/左右反転/).check()
+    await row.getByLabel(/最前面/).uncheck()
+    await expect.poll(async () => (await calls(page, 'preview_config')).at(-1)?.args.patch).toMatchObject({
+      mascot: { characters: { [character]: { flipX: true, alwaysOnTop: false } } },
+    })
+  }
+  await cancelButton(page).click()
+  await openSettings(page)
+  for (const character of chars.slice(4)) {
+    const row = page.getByRole('group', { name: names[chars.indexOf(character)], exact: true })
+    await expect(row.getByLabel(/左右反転/)).not.toBeChecked()
+    await expect(row.getByLabel(/最前面/)).toBeChecked()
+    await expect(row.getByLabel(/を有効にする/)).toBeChecked()
+    await expect(row.locator('select')).toHaveValue(model)
+  }
 })

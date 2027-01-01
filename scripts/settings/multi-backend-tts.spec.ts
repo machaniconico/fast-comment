@@ -5,6 +5,10 @@ const characters = {
   metan: '四国めたん',
   tsumugi: '春日部つむぎ',
   yukari: '結月ゆかり',
+  no7: 'No.7',
+  zunko: '東北ずん子',
+  mochiko: 'もち子さん',
+  hau: '雨晴はう',
 } as const
 type Character = keyof typeof characters
 type Engine = 'voicevox' | 'bouyomi' | 'assistantSeika' | 'webSpeech'
@@ -227,7 +231,7 @@ async function openChannelDialog(page: Page, entry: 'settings' | 'chip') {
 }
 
 test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', async ({ page }) => {
-  await fixture(page, { backend: 'none', enabled: ['zundamon', 'metan', 'tsumugi', 'yukari'] })
+  await fixture(page, { backend: 'none', enabled: Object.keys(characters) as Character[] })
   await openSettings(page)
   const tts = settings(page)
   const seika = tts.getByLabel(seikaLabel)
@@ -241,7 +245,7 @@ test('settings_tts_shows_one_panel_per_used_engine_and_restores_hidden_values', 
 
   await expect(tabs(page)).toHaveCount(0)
   await expect(tts.locator('[data-tts-engine]')).toHaveCount(0)
-  await expect(tts.locator('[data-tts-character]')).toHaveCount(4)
+  await expect(tts.locator('[data-tts-character]')).toHaveCount(8)
   await expect(tts.getByText(/設定するエンジンがありません/)).toBeVisible()
 
   // The compatibility quick setting stays at the default selector.
@@ -619,6 +623,7 @@ test('settings_tts_assignment_is_keyboard_operable_at_320_and_460px', async ({ b
             await tabTo(page, assignment(page, id))
             await expect(assignment(page, id)).toBeFocused()
           }
+          await tabTo(page, row, 'Shift+Tab')
           expect(await row.evaluate(element => element.matches(':focus-visible'))).toBe(true)
 
           const option = row.locator('option[value="assistantSeika"]')

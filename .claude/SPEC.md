@@ -312,7 +312,7 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 
 ### 6.2 複数マスコットとコメント読み上げ
 
-新規プロファイルでは全キャラの有効化・起動時表示は OFF、表情は OFF、反応は担当のみ。既存設定で表情・反応が欠けている場合はそれぞれ ON・表示中の全員とする。
+設定画面、担当抽選、スナップショットは次の 8 人の順に揃える。新規プロファイルでは全キャラの有効化・起動時表示は OFF、表情は OFF、反応は担当のみ。既存設定で表情・反応が欠けている場合はそれぞれ ON・表示中の全員とする。
 
 | 固定順 | ID | ウィンドウラベル | OBS で選ぶタイトル | VOICEVOX 標準 ID |
 | --- | --- | --- | --- | --- |
@@ -320,6 +320,10 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 | 2 | `metan` | `mascot-metan` | fast-comment マスコット（四国めたん） | 2 |
 | 3 | `tsumugi` | `mascot-tsumugi` | fast-comment マスコット（春日部つむぎ） | 8 |
 | 4 | `yukari` | `mascot-yukari` | fast-comment マスコット（結月ゆかり） | なし（AssistantSeika CID） |
+| 5 | `no7` | `mascot-no7` | fast-comment マスコット（No.7） | 29 |
+| 6 | `zunko` | `mascot-zunko` | fast-comment マスコット（東北ずん子） | 107 |
+| 7 | `mochiko` | `mascot-mochiko` | fast-comment マスコット（もち子さん） | 20 |
+| 8 | `hau` | `mascot-hau` | fast-comment マスコット（雨晴はう） | 10 |
 
 #### 表示と操作
 
@@ -329,13 +333,19 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 - 最前面・左右反転の設定を保存値に戻してもプレビューは反映する。設定差分がなくなった場合は「元に戻す」を表示し、保存ボタンは無効にする。取消と全体保存の成功時にプレビューを終了し、保存値が変わらなかった項目は手動値を復元する。
 - ヘッダーの「反転」は実行時のみで、設定の revision とファイルを変更しない。素材切替・再表示・無関係な保存でも維持し、Live2D・PSD 共通の canvas に CSS の `scaleX(-1)` を適用する。反転単独では対象行の `stateRevision` だけを 1 進め、再読込せず表情と口パクを継続する。同値以下の通知は両画面で無視する。
 - 予期しない破棄はインスタンスを照合して当該行だけ非表示にし、素材世代を更新する。次回表示で再生成する。メイン終了時は新規表示を止め、非表示分を含めすべての破棄を試みる。
-- メインの `mascot_snapshot` は固定順の `windows` と Rust で定義した `voicevoxSpeakerIds` を返す。各マスコットには自分の行だけ返す。行は `character, enabled, visible, alwaysOnTop, flipX, expressionsEnabled, expressionEpoch, modelId, stateRevision, generation`。メインと対象だけに `mascot-state` を送り、購読後に取得した初期状態・イベント・操作結果を行別の `stateRevision` で統合する。各番号は 0 始まり。状態を更新するたびに `stateRevision` を進め、表示・有効化・モデル・素材の更新で `generation` を進める。表情設定が ON/OFF で切り替わるたびに `expressionEpoch` を進める。
+- メインの `mascot_snapshot` は固定順の `windows` 8 件と Rust で定義した `voicevoxSpeakerIds` 7 件（ゆかり以外）を返す。各マスコットには自分の行だけ返す。行は `character, enabled, visible, alwaysOnTop, flipX, expressionsEnabled, expressionEpoch, modelId, stateRevision, generation`。メインと対象だけに `mascot-state` を送り、購読後に取得した初期状態・イベント・操作結果を行別の `stateRevision` で統合する。各番号は 0 始まり。状態を更新するたびに `stateRevision` を進め、表示・有効化・モデル・素材の更新で `generation` を進める。表情設定が ON/OFF で切り替わるたびに `expressionEpoch` を進める。
 - `mascot_set_visible({character, visible})` と素材管理はメイン専用。マスコットはイベント購読・解除と `mascot_snapshot`、`mascot_window_action`（drag / hide / toggle_pin / toggle_flip / resize）、`live2d_active_model` のみ。実ラベルで対象を決め、明示のキャラ指定と子ウィンドウ生成を拒否する。旧ラベルと未知の `mascot-` ラベルは全拒否。メインのモデル解決はキャラ指定必須。応答のキャラと世代が一致する時だけ描画する。
-- 各行のセットアップで標準話者の接続確認、配布先案内、素材登録を行う。「VOICEVOX を使う」は全体のバックエンドとエンジンをドラフトに反映する。ON/OFF やモデル設定で全体話者 ID と語尾設定は変えない。モデル・Cubism Core・VOICEVOX は同梱しない。
+- 各行のセットアップで音声の接続確認と素材登録を行う。No.7・東北ずん子・もち子さん・雨晴はうは VOICEVOX の話者名が表示名と異なっても標準 ID があれば接続成功とする。「VOICEVOX を使う」は全体のバックエンドとエンジンをドラフトに反映する。ON/OFF やモデル設定で全体話者 ID と語尾設定は変えない。モデル・Cubism Core・VOICEVOX は同梱しない。
 - Live2D 素材はアプリデータの `live2d/` に保存する。利用条件に同意した場合のみ Cubism Core 5-r.5 を導入する。ai-teacher の検証済み Core を優先し、なければ公式 ZIP を取得して ZIP と Core の SHA-256 を検証する。
-- ai-teacher と Steam の VTube Studio の候補、または指定したフォルダ / ZIP / model3.json / PSD からモデルを取り込む。選択・解除・削除は即時反映し、モデル選択の変更は設定の revision に反映する。配信は `live2d://localhost/` に限定し、登録ファイルと Core のハッシュを確認する。
-- PSD は標準 Downloads 直下と立ち絵候補の直下も限定探索する。フォルダ・ZIP は model3.json 優先、なければ単一 PSD を登録する。PSD v1、64 MiB 以下、描画は 8 bit RGB のレイヤー素材に対応する。models.json の kind 省略は live2d とし、psd のときは psd にファイル名を記録する。キャラごとのモデル ID と読み上げ選択は共通。
-- PSD は Cubism 不要。Worker でレイヤーを分類し、坂本アヒル式ゆかり ver1.2・つむぎ・ずんだもん V3 のプリセットまたは名前から表情を判定する。Canvas 2D で口パク、瞬き、呼吸、うなずき、表情を描画し、モデル切替時は Canvas を再生成する。
+- 自動検出した候補、または指定したフォルダ / ZIP / model3.json / PSD からモデルを取り込む。選択・解除・削除は即時反映し、モデル選択の変更は設定の revision に反映する。配信は `live2d://localhost/` に限定し、登録ファイルと Core のハッシュを確認する。
+- 候補は fast-comment/models（直下・1 階層下の PSD、ZIP、model3.json、名前自由）、Steam の VTube Studio（候補名の model3.json）、Downloads（候補名の PSD・ZIP と候補フォルダ直下の PSD・ZIP）の順で、同じ取得元ではパス順に並べる。Downloads は直下 4096 件、候補フォルダ 32 件、各 64 件まで。フォルダ上限後も直下ファイルを調べる。リンク・非 UTF-8 パス・重複を除き、上限 32 件を超える場合は識別できた各キャラの候補を 1 件ずつ確保する。
+- 候補語に `no7`、`no.7`、`no 7`、ナンバーセブン、`zunko`、ずん子、`mochiko`、もち子、`hau`、雨晴はうを含む。英字は大小を区別せず、No.7 の英数表記と hau は前後が英数字なら除く。検出だけでは登録せず、取り込み先は操作中の行とする。
+- フォルダ・ZIP は model3.json 優先、なければ単一 PSD を登録する。PSD v1、64 MiB 以下、描画は 8 bit RGB のレイヤー素材に対応する。models.json の kind 省略は live2d とし、psd のときは psd にファイル名を記録する。キャラごとのモデル ID と読み上げ選択は共通。
+- PSD は Cubism 不要。Worker でレイヤーを分類し、坂本アヒル式ゆかり ver1.2・つむぎ・ずんだもん V3・No.7・東北ずん子・もち子さん・雨晴はうのプリセットまたは名前から表情を判定する。Canvas 2D で口パク、瞬き、呼吸、うなずき、表情を描画し、モデル切替時は Canvas を再生成する。
+- 追加の 4 人は完全なレイヤー階層・種別・実名から判定し、署名不足なら汎用リグ、任意差分がなければ通常差分を使う。9 表情 × 口 3 段階 × 瞬き 2 状態を Worker で前計算する。発話時だけ静止口を半開・全開に置換し、閉じ形の表情目は瞬きで変えない。
+  - No.7 は口パク 5 → 3 → 1、閉じ目は瞬き 5。東北ずん子はほほえみ → お → あはー、瞬きには `!目/*閉じ目` を使う。反転目を除き、照れ・悲しみ・心配で赤面・涙・汗を選ぶ。
+  - もち子さんはニコ → ほ → 笑顔　わはー、瞬きは閉じ。衣装・装備・尻尾を保ち、非表示の表情グループから赤面か涙だけを選ぶ。邪悪は出さない。
+  - 雨晴はうはほほえみ → お → わあー、瞬きは閉じ。標準防護具と腕を保ち、直下のマスクとアイシールドを全フレームから除く。瞬き・単体目では白目と黒目を両方外し、解除時に表情に応じた組を復元する。
 - ゆかりの PSD はレイヤー階層の署名で判定する。一体型と分離型の眉・目を排他的に選び、瞬きは分離型の目だけを置換する。閉口時は表情の静止口、発話時は開け小・大を使用する。任意差分は通常表情や PSD の既定表示で補い、署名不足時は汎用リグを使う。
 - ゆかりの PSD 口パクはキャラクターが `yukari` のときだけ適用する。半開→全開の上昇閾値は 0.55、全開→半開の下降閾値は 0.52、全開の最小保持は 24 ms。閉口保持 60 ms と無音 0.02 は他キャラと共通で、他キャラの PSD は下降 0.55・全開保持なしを維持する。 閉口候補（0.02 以上 0.10 未満）では、全開直後でも全開の 24 ms 保持より閉口保持（半開・60 ms）を優先する。
 - ゆかりの継承・各行の明示割当も §6 の稼働対象判定に含む。スキップ・キュー消去・一時停止・終了は処理中の復旧を中断し、音声・代替発話・警告を送らない。先行 WAV のスキップ時も先読み中の復旧は中断する。通常の先読み合成は維持する。
@@ -345,8 +355,8 @@ trait TtsBackend { async fn speak(&self, text: String) -> Result<()>; fn availab
 
 #### 話者・声・語尾
 
-- TTS 設定は既定、固定 4 行の割当、使用エンジンごとの設定の順。OFF 行も事前設定できる。既定 OFF 中も ON 行の明示割当を表示し、保存できても発話しない旨を示す。既定横の VOICEVOX 接続・モデル一覧は従来どおり既定が棒読みちゃん・Seika 以外のとき表示する。
-- ゆかりの VOICEVOX と他 3 行の Seika はリスナー・枠の指定がなければ共通の声を使う。語尾変換は方式に依存しない。キューから取り出した時点の TTS とマスコット設定を待機中も維持し、外部方式の失敗時は担当を保ったまま Web Speech のリスナー声、全体声の順で解決する。
+- TTS 設定は既定、固定 8 行の割当、使用エンジンごとの設定の順。OFF 行も事前設定できる。既定 OFF 中も ON 行の明示割当を表示し、保存できても発話しない旨を示す。既定横の VOICEVOX 接続・モデル一覧は従来どおり既定が棒読みちゃん・Seika 以外のとき表示する。
+- ゆかりの VOICEVOX と他 7 行の Seika はリスナー・枠の指定がなければ共通の声を使う。語尾変換は方式に依存しない。キューから取り出した時点の TTS とマスコット設定を待機中も維持し、外部方式の失敗時は担当を保ったまま Web Speech のリスナー声、全体声の順で解決する。
 
 - 単一ワーカーが待機期限、pause、epoch、除外設定と整形後の空白を確認し、合成前に同じ有効設定から TTS と ON 行を取得する。表示・素材・エンジン疎通は抽選に影響しない。0 人なら従来 TTS、1 人なら確定、複数なら固定順から均等抽選する。`avoidConsecutive` は 2 人以上なら直前の当選者だけを候補から外す。乱数失敗時は警告して最初の候補を採用する。
 - TTS 設定では、バックエンド横の「接続・モデル取得」で選択中エンジンの話者を取得する。キャラ行の「接続確認」は VOICEVOX の話者一覧に選択中の ID があるか確認する。話者の変更はライブプレビューと保存の対象。棒読みちゃんの接続確認は TCP 接続だけを試す。明示した VOICEVOX の接続確認では起動後に再試行できる。自動取得・テスト発話からは起動しない。接続先・種別・認証入力の変更後やパネル消失後は古い応答を反映しない。
@@ -429,7 +439,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
   - キーワードエフェクトは §9.2。アプリ内エフェクト有効時は、YouTube匿名リアクションの絵文字別増分を専用16msバッチIPCで受け、右端寄りに浮上・フェード表示する。初回pollはrolling windowの再送分なので、再接続時の重複を避けるため統計・演出とも更新しない。描画数は画面幅別の上限を設け、`prefers-reduced-motion` では演出を省略する。コメント/TTS/OBSには混ぜない。
 - **マルチカラム表示** (`MultiColumnView.svelte`): チャンネル/種別ごとの複数列ビュー。
 - **設定/モデレーションのポータビリティ** (`ConfigPortability.svelte`, `ModerationPortability.svelte`): 設定・NG/ハイライトのエクスポート/インポート。
-  - 保存済みの既定・OFF 行を含む明示割当・話者・効果を移行する。未保存プレビューは含めず、旧形式の欠落行は継承に戻す。固定 4 行の `ttsBackend` は Seika の秘密値と一致しても固定語彙として扱う。接続先フィルターと端末値優先の規則を維持する。
+  - 保存済みの既定・OFF 行を含む明示割当・話者・効果を移行する。未保存プレビューは含めず、旧形式の欠落行は継承に戻す。固定 8 行の `ttsBackend` は Seika の秘密値と一致しても固定語彙として扱う。接続先フィルターと端末値優先の規則を維持する。
   - 設定の書き出しは `export_config`、読み込みは `import_config` で行い、どちらも Rust 側(`backup.rs` の `export_config` / `merge_import`)で資格情報を扱う。UI は受け取った JSON に外観設定を添えて表示・保存するだけで、`get_config` の値を書き出さない。両 IPC はメインウィンドウ以外からの呼び出しを固定文言で拒否する。
   - ファイルは `{ schema: "fast-comment/settings-v2", version: 2, exportedAt, config, appearance }`。読み込みは旧形式(`schema: "fast-comment/settings"`、または schema なし)も受け付ける。schema を変えたのは、v0.8.0 までの版が `credentials` の無いファイルを読み込んで今の資格情報を空にしないため(旧版は schema が違うファイルを拒否する)。
   - 書き出す JSON には `credentials` の欄を入れない(鍵・トークン・Cookie に加え、Client ID と Twitch のユーザー名も含む欄全体)。`xOverrides.bearerToken` と `youtubeOverrides.apiKey` も入れない。`tts.options.bouyomiPath` も入れない(Windows のユーザー名を含みうる。読み込みは今の値を残すので不要)。URL の欄(`tts.options.voicevoxUrl`、`xOverrides.endpoints`、`niconicoOverrides.endpoints`、`twitcastingOverrides.endpoints`)はユーザー情報(`user:pass@`)を消す(解析できず `@` を含む値は空にする)。欄の一覧と URL の処理は自動バックアップ(§10.1)と同じ定数・関数を使う。
@@ -568,7 +578,7 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 ### キャラクター別の読み上げ方式
 
-- `mascot.characters.<id>.ttsBackend` は固定 4 行のみ。`voicevox`、`bouyomi`、`assistantSeika`、`webSpeech` を受理する。欠落・null は継承。読込時は書き戻さず、次回保存・応答では継承キーを省く。既定と同じ明示値も保持する。旧版では未知キーとして無視され、再保存で消える。
+- `mascot.characters.<id>.ttsBackend` は固定 8 行のみ。`voicevox`、`bouyomi`、`assistantSeika`、`webSpeech` を受理する。欠落・null は継承。読込時は書き戻さず、次回保存・応答では継承キーを省く。既定と同じ明示値も保持する。旧版では未知キーとして無視され、再保存で消える。
 - 保存、プレビュー、取込、復元では `none` を含む不正値を固定パスで拒否し、入力値を出力しない。プレビューの解除は null、順序と競合は既存の epoch・seq・previewBarrier・baseRevision に従う。キャラ ON/OFF の即時保存では保存済みの enabled だけ変更する。
 
 ### AssistantSeika の接続設定と資格情報
@@ -599,7 +609,8 @@ MVP(§8)に加えて以下が出荷済み。いずれも `config.ui` 等で ON/O
 
 ### マスコット設定
 
-- `mascot.characters` と `live2d.modelIds` は §6.2 の固定 4 キー。各行の `enabled=false`、`showOnStartup=false`、`alwaysOnTop=true`、`flipX=false`（省略・旧形式移行時も同じ。「設定を保存」でキャラ別の既定値を確定）、`voicevoxSpeakerId=null`（標準 ID）、モデルは null が既定。`mascot.repeatMode` は random（既定）/ avoidConsecutive、`mascot.reactionMode` は新規時 speakerOnly、欠落時 allVisible。`mascot.expressionsEnabled` は新規時 false、欠落時 true。実行時の表示・ピン・左右反転・履歴・再生状態は保存しない。
+- `mascot.characters` と `live2d.modelIds` は §6.2 の固定 8 キー。各行の `enabled=false`、`showOnStartup=false`、`alwaysOnTop=true`、`flipX=false`（省略・旧形式移行時も同じ。「設定を保存」でキャラ別の既定値を確定）、`voicevoxSpeakerId=null`（標準 ID）、モデルは null が既定。`mascot.repeatMode` は random（既定）/ avoidConsecutive、`mascot.reactionMode` は新規時 speakerOnly、欠落時 allVisible。`mascot.expressionsEnabled` は新規時 false、欠落時 true。実行時の表示・ピン・左右反転・履歴・再生状態は保存しない。
+- 旧 3・4 行の設定、バックアップ ZIP、設定書き出し JSON は既存の行、話者 ID 0、ゆかりの CID、モデル UUID を維持し、欠落行を既定値で補う。読込だけでは元ファイルを変更せず、次回保存で両マップを 8 キーに揃える。未指定の `ttsBackend` と `voicevoxSpeakerId` は出力しない。バックアップ形式のバージョンは維持する。書き出し JSON のモデル参照は UUID のみで、別端末では対応素材の登録が必要。
 - 両マップは独立に存在を判定し、空や部分指定でも存在すれば旧値を補わない。未知のキーは無視する。モデル ID は前後の空白を除き小文字のハイフン付き UUID に揃え、無効値・非文字列はその行だけ null。未登録 UUID も保持する。
 - `characters` 欠落時は旧 `mascot.character` の 1 行を ON にし、旧起動・最前面フラグを移す。off・未指定なら全員 OFF でフラグをずんだもんに移す。`modelIds` 欠落時の有効な旧 `live2d.modelId` は旧キャラ（off・未指定ならずんだもん）へ移す。旧キャラはこのいずれかの移行で必要な時だけ検証する。TTS 設定を保持し、読込時に書き戻さず、保存・返却・バックアップ・復元は正規形だけを出力する。
 - 既知のマップ・行はオブジェクト、フラグは真偽値、モードは定義済み文字列、`voicevoxSpeakerId` は u32 または null を要求する。移行で読む旧項目も同じ規則で検証し、不正な値は固定の項目パスを示して拒否する。起動時は退避成功後に不正なマスコット設定を含む元ファイルを取り除き、全体の既定値で開始する。退避失敗時は保存停止。

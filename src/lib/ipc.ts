@@ -518,7 +518,7 @@ export function takeStartupRestoreFailure(): Promise<RestoreFailureNotice | null
   return invoke<RestoreFailureNotice>('take_startup_restore_failure');
 }
 
-export type MascotId = 'zundamon' | 'metan' | 'tsumugi' | 'yukari';
+export type MascotId = typeof import('./ttsEngines').characters[number]['id'];
 
 import type { Engine } from './ttsEngines';
 

@@ -7,36 +7,34 @@
   } from '../ipc';
 
   import { draft } from '../settingsDraft.svelte';
-  import { names, slotBackend } from '../ttsEngines';
+  import { characters, names, slotBackend } from '../ttsEngines';
   import type { TtsBackend } from '../channelOverrides';
   const VOICEVOX_URL = 'https://voicevox.hiroshiba.jp/';
-  const profiles = {
+  const materials: Partial<Record<Character, { url: string; label: string; note: string }>> = {
     zundamon: {
-      name: 'ずんだもん',
       url: 'https://www.live2d.com/learn/sample/zundamon/',
       label: '公式サンプルずんだもんモデル配布ページ',
       note: '坂本アヒルさんのイラストを使ったLive2Dモデルです。利用条件は配布ページで確認できます。'
     },
     metan: {
-      name: '四国めたん',
       url: 'https://zunko.jp/',
       label: '東北ずん子・ずんだもんプロジェクト公式サイト',
       note: '公式BOOTHショップで四国めたんのLive2Dモデルを確認できます。'
     },
     yukari: {
-      name: '結月ゆかり', url: 'https://tachie.net/w/6FCV2yZAwe',
+      url: 'https://tachie.net/w/6FCV2yZAwe',
       label: '坂本アヒル式 結月ゆかり立ち絵素材 1.2',
       note: '配布条件を確認し、ZIP または PSD を取り込んでください。'
     },
     tsumugi: {
-      name: '春日部つむぎ',
       url: 'https://booth.pm/items/8818575',
       label: 'KASUKABEproject公式BOOTH',
       note: '春日部つむぎのLive2Dモデルを無料で配布しています。'
-    }
-  } satisfies Record<Character, { name: string; url: string; label: string; note: string }>;
+    },
+  };
 
-  const ids: Character[] = ['zundamon', 'metan', 'tsumugi', 'yukari'];
+  const ids = characters.map(({ id }) => id);
+  const displayName = (id: Character) => characters.find(c => c.id === id)!.name;
   let {
     config = $bindable(), seikaSpeakers, seikaSetup, yukariSetup = $bindable(false), engineUrl, applyVoice, onSelection, backend, voicevoxEngine, pendingMascot, toggleMascotEnabled
   }: {
@@ -59,7 +57,8 @@
   let updatingVisibility = $state<Character | null>(null);
   let windowError = $state('');
   let setup = $state<Character | null>(null);
-  let profile = $derived(setup && profiles[setup]);
+  let profile = $derived(setup && characters.find(c => c.id === setup));
+  let material = $derived(setup && materials[setup]);
   type Probe = { url: string; status: 'checking' | 'ready' | 'missing' | 'offline' };
   let results = $state<Partial<Record<Character, Probe>>>({});
   let result = $derived(setup ? results[setup] : undefined);
@@ -139,7 +138,7 @@
     try {
       receive(await mascotSetVisible(character, !snapshots[character]?.visible));
     } catch (error) {
-      windowError = `${profiles[character].name}の表示を切り替えられませんでした（${String(error)}）`;
+      windowError = `${displayName(character)}の表示を切り替えられませんでした（${String(error)}）`;
     } finally {
       updatingVisibility = null;
     }
@@ -149,14 +148,16 @@
     const character = setup;
     if (!character || status === 'checking') return;
     if (speakerIds[character] === undefined) return;
-    const selected = profiles[character];
+    // Keep the original profiles' exact-name check. New profiles can have engine-specific names.
+    const checkName = character === 'zundamon' || character === 'metan' || character === 'tsumugi';
     const url = engineUrl;
     results[character] = { url, status: 'checking' };
     const request = results[character];
     try {
       const { speakers } = await probeTtsEngine('voicevox', url);
       if (results[character] !== request) return;
-      const found = speakers.some(({ id, name }) => id === speakerIds[character] && name === selected.name);
+      const found = speakers.some(({ id, name }) => id === speakerIds[character] &&
+        (!checkName || name === displayName(character)));
       results[character] = { url, status: found ? 'ready' : 'missing' };
     } catch {
       if (results[character] === request) results[character] = { url, status: 'offline' };
@@ -185,7 +186,7 @@
   }
 
   function deleteModel(id: string) {
-    const names = ids.filter(key => assignedModel(key) === id).map(key => profiles[key].name);
+    const names = ids.filter(key => assignedModel(key) === id).map(displayName);
     if (confirm(`共有ライブラリから削除しますか？\n選択を解除するキャラ：${names.join('、') || 'なし'}`)) {
       void updateAssets(() => live2dDeleteModel(id));
     }
@@ -222,8 +223,7 @@
   {/if}
   {#if !assigned && (backend !== 'voicevox' || voicevoxEngine !== 'voicevox')}<p>読み上げ設定で選んだエンジンを使います。棒読みちゃん・AivisSpeech では、ゆかりだけ AssistantSeika を使います。</p>{/if}
   <p>キャラの ON/OFF とモデルの変更はすぐに保存されます。</p>
-  {#each ids as id}
-    {@const name = profiles[id].name}
+  {#each characters as { id, name } (id)}
     {@const snapshot = snapshots[id]}
     {@const selected = assignedModel(id)}
     <fieldset class="slot">
@@ -368,8 +368,12 @@
           {:else}
             {#if assets}<p>導入済みのモデルは見つかりませんでした。</p>{/if}
           {/each}
-          <a href={profile.url} target="_blank" rel="noopener noreferrer" onclick={openMaterial}>{profile.label}</a>
-          <p>{profile.note}</p>
+          {#if material}
+            <a href={material.url} target="_blank" rel="noopener noreferrer" onclick={openMaterial}>{material.label}</a>
+            <p>{material.note}</p>
+          {:else}
+            <p>{profile.name}の素材の利用条件を確認し、ZIP または PSD を取り込んでください。</p>
+          {/if}
           <label for="model-path">フォルダ、ZIP、.model3.json または .psd の絶対パス</label>
           <div class="row">
             <input id="model-path" type="text" placeholder="例 C:\素材\立ち絵.psd" bind:value={path} />

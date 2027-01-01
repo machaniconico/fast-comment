@@ -432,3 +432,76 @@ fn errors_do_not_contain_absolute_paths() {
         assert!(!msg.is_ascii(), "日本語のメッセージではない: {msg}");
     }
 }
+
+#[tokio::test]
+async fn mascot_rows_survive_legacy_and_current_startup_import_and_staged_zip() {
+    use super::assistant_seika::{get, load, save, CHARACTERS};
+    use fast_comment_lib::acceptance::AppHarness;
+
+    let mut config = json!({"mascot":{"characters":{}}, "live2d":{"modelIds":{}}});
+    for (i, id) in CHARACTERS.into_iter().enumerate() {
+        let mut row = json!({
+            "enabled":i % 2 == 0, "showOnStartup":i % 3 == 0,
+            "alwaysOnTop":i % 2 == 1, "flipX":i >= 2,
+            "ttsBackend":(["voicevox","webSpeech","bouyomi","assistantSeika"][i % 4])
+        });
+        if id == "yukari" {
+            row["assistantSeikaCid"] = json!(13);
+        } else {
+            row["voicevoxSpeakerId"] = json!(i % 4);
+        }
+        config["mascot"]["characters"][id] = row;
+        config["live2d"]["modelIds"][id] = json!(format!("550e8400-e29b-41d4-a716-44665544000{i}"));
+        if i != 3 && i != 7 {
+            continue;
+        }
+
+        let mut expected = config.clone();
+        for &missing in &CHARACTERS[i + 1..] {
+            expected["mascot"]["characters"][missing] = json!({
+                "enabled":false,"showOnStartup":false,"alwaysOnTop":true,"flipX":false
+            });
+            expected["live2d"]["modelIds"][missing] = Value::Null;
+        }
+        let check = |value: &Value| {
+            assert_eq!(
+                value["mascot"]["characters"],
+                expected["mascot"]["characters"]
+            );
+            assert_eq!(value["live2d"]["modelIds"], expected["live2d"]["modelIds"]);
+        };
+
+        let (dir, app) = load(&config).await;
+        check(&get(&app).await["config"]);
+        assert_eq!(app.disk_bytes().await, serde_json::to_vec(&config).unwrap());
+        save(&app, |_| {}).await;
+        check(&app.disk_config().await);
+        let reopened = AppHarness::open(dir.path()).await.unwrap();
+        check(&get(&reopened).await["config"]);
+        let exported = reopened.export_config().await.unwrap();
+        check(&exported);
+        let (_dir, local) = load(&json!({})).await;
+        let incoming = if i == 3 { config.clone() } else { exported };
+        check(&local.import_config(incoming).await.unwrap()["config"]);
+        check(&local.disk_config().await);
+
+        let archive = format!("fc-backup-{T0}.zip");
+        if i == 3 {
+            // Feed the original four keys to the restorer without today's writer adding defaults.
+            write_zip(
+                dir.path(),
+                &archive,
+                &[
+                    ("manifest.json", &valid_manifest(&["config.json"])),
+                    ("config.json", &config.to_string()),
+                ],
+            );
+        } else {
+            create_backup(dir.path(), T0).unwrap().unwrap();
+        }
+        write(dir.path(), "config.json", "{}");
+        stage_restore(dir.path(), &archive, T0 + 1000).unwrap();
+        assert!(apply_pending_restore(dir.path(), T0 + 2000).unwrap());
+        check(&serde_json::from_str(&read(dir.path(), "config.json")).unwrap());
+    }
+}

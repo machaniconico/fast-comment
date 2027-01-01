@@ -121,7 +121,7 @@ struct Utterance {
 
 #[derive(Default)]
 pub struct MascotFrameRouter {
-    rows: [Pending; 4],
+    rows: [Pending; MascotId::ALL.len()],
     waiting: VecDeque<Utterance>,
     current: Option<Utterance>,
 }

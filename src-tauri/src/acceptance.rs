@@ -121,8 +121,8 @@ impl TtsSink for Sink {
     }
 }
 struct Windows {
-    rows: [MascotSnapshot; 4],
-    instances: [Option<Uuid>; 4],
+    rows: [MascotSnapshot; MascotId::ALL.len()],
+    instances: [Option<Uuid>; MascotId::ALL.len()],
 }
 pub struct AppHarness {
     dir: PathBuf,
@@ -522,7 +522,7 @@ impl AppHarness {
             .await
             .map_err(seika::error)
     }
-    pub fn mascot_window_labels(&self) -> [&'static str; 4] {
+    pub fn mascot_window_labels(&self) -> [&'static str; MascotId::ALL.len()] {
         MascotId::ALL.map(mascot::window_label)
     }
     pub fn command_allowed(&self, label: &str, cmd: &str) -> bool {
