@@ -23,7 +23,7 @@ import {
   type PsdExpression,
   type PsdSelections
 } from './expressions.ts'
-import { applyPsdRigPreset } from './rigPresets.ts'
+import { applyPsdRigPreset, detectHau } from './rigPresets.ts'
 
 export type { PsdExpression, PsdSelections }
 
@@ -596,4 +596,144 @@ export const resolvePsdVisibleLayers = (
   for (const layer of layers) if (excluded.some((id) => layer.id === id || isDescendantOf(layer, id)))
     visible.delete(layer.id)
   return layers.filter((layer) => visible.has(layer.id)).map((layer) => layer.id)
+}
+
+export interface PsdOutfit {
+  id: string
+  label: string
+  groupId: number | null
+  layerId: number
+}
+
+const outfitHeading = /^(服|服装|衣装|outfits?|costumes?)$/
+const facialPart = /顔|表情|眉|まゆ|記号|頭|ほっぺ|face|expression|brow|symbol|head/iu
+const hauOutfits = ['*標準防護具', '*いつもの服']
+const defaultOutfitBranchRig: PsdRig = {
+  version: 1, selections: { neutral: [], happy: [], thinking: [] },
+  mouth: { group: null, closed: null, half: null, open: null }, eyes: { group: null, closed: null }
+}
+
+// Isolate the branch so only its root is lifted. Empty selections ask the
+// existing resolver for PSD defaults, including radio and forced visibility.
+function visibleOutfitLayers(manifest: PsdLayerManifest, branch: Map<number, number>,
+  root: number, images?: ReadonlyMap<number, unknown>) {
+  const byId = new Map(manifest.layers.map(l => [l.id, l]))
+  const layers = manifest.layers.filter(l => branch.get(l.id) === root)
+    .map(l => l.id === root ? { ...l, parentId: undefined, defaultVisible: true } : l)
+  const visible = new Set(resolvePsdVisibleLayers({ ...manifest, layers }, defaultOutfitBranchRig,
+    { mouthStage: 0, blink: false }, 'neutral'))
+  const { w, h } = manifest.canvas
+  // The compositor clips individual rasters. Descendants cannot draw independently
+  // of a clipped group, even when the group's base is in the same outfit branch.
+  const drawable = new Set(layers.filter(l => {
+    const { left, top, width, height } = l.bounds
+    return l.kind === 'raster' && visible.has(l.id) && l.opacity > 0 && (!images || images.has(l.id)) &&
+      Math.min(w, left + width) > Math.max(0, left) &&
+      Math.min(h, top + height) > Math.max(0, top) &&
+      everyInChain(l, byId, node => node.kind !== 'group' || node.clippingBase === undefined)
+  }).map(l => l.id))
+  return layers.filter(l => drawable.has(l.id) &&
+    (l.clippingBase === undefined || drawable.has(l.clippingBase)))
+}
+
+// Keep the whole sibling set even when an individual path cannot be saved.
+// Otherwise switching away from an invalid default would leave it on screen.
+function outfitGroups(manifest: PsdLayerManifest) {
+  const { layers } = manifest
+  const byId = new Map(layers.map(l => [l.id, l]))
+  const paths = new Map<string, number>()
+  for (const l of layers) {
+    const path = JSON.stringify(l.path)
+    paths.set(path, (paths.get(path) ?? 0) + 1)
+  }
+  const groups: { choices: PsdOutfit[]; branch: Map<number, number> }[] = []
+  const occupied = new Set<number>()
+  const normal = (l: ManifestLayer) => !parsePsdToolName(l.name).modifiers.length
+  const safe = (l: ManifestLayer) => {
+    const name = nameOf(l).normalize('NFKC')
+    return !facialPart.test(name) && !EYE.test(name) && !MOUTH.test(name)
+  }
+  const encoder = new TextEncoder()
+
+  function add(roots: ManifestLayer[], groupId: number | null, siblings: ManifestLayer[]) {
+    if (roots.length < 2) return
+    const branch = new Map<number, number>()
+    const names = new Set(roots.map(nameOf))
+    const radioGroup = groupId !== null && roots[0].radio
+    const flipped = siblings.filter(l => !l.forced && !normal(l) && l.radio === roots[0].radio &&
+      (radioGroup || names.has(nameOf(l))))
+    for (const root of [...roots, ...flipped]) branch.set(root.id, root.id)
+    for (const l of layers) {
+      const parent = l.parentId === undefined ? undefined : branch.get(l.parentId)
+      if (parent !== undefined) branch.set(l.id, parent)
+    }
+    for (const l of layers) {
+      if (branch.has(l.id) && !safe(l)) return
+      if (l.clippingBase !== undefined && branch.get(l.id) !== branch.get(l.clippingBase)) return
+    }
+    const choices: PsdOutfit[] = []
+    for (const root of roots) {
+      const id = JSON.stringify(root.path)
+      const label = nameOf(root)
+      if (!label || paths.get(id) !== 1 || root.path.some(part => /\p{Cc}/u.test(part)) ||
+          encoder.encode(id).length > 256) continue
+      if (!visibleOutfitLayers(manifest, branch, root.id).length) continue
+      choices.push({ id, label, groupId, layerId: root.id })
+    }
+    if (choices.length < 2) return
+    groups.push({ choices, branch })
+    for (const id of branch.keys()) occupied.add(id)
+  }
+
+  if (detectHau(manifest)) {
+    const siblings = layers.filter(l => l.parentId === undefined)
+    const roots = siblings.filter(l => hauOutfits.includes(l.name))
+    if (roots.length === 2 && roots.every(l => l.kind === 'group')) add(roots, null, siblings)
+  }
+  for (const heading of layers) {
+    if (heading.kind !== 'group' || occupied.has(heading.id) ||
+        !outfitHeading.test(nameOf(heading).normalize('NFKC').toLowerCase()) ||
+        !everyInChain(heading, byId, l => l.defaultVisible && normal(l) && safe(l) && !l.radio)) continue
+    const direct = layers.filter(l => l.parentId === heading.id)
+    if (direct.some(l => l.forced && l.radio)) continue
+    const ordinary = direct.filter(normal)
+    if (!ordinary.every(safe)) continue
+    const children = ordinary.filter(l => !l.forced)
+    const radios = children.filter(l => l.radio)
+    if (radios.length) add(radios, heading.id, direct)
+    else if (children.every(l => l.kind === 'group') && children.filter(l => l.defaultVisible).length === 1)
+      add(children, heading.id, direct)
+  }
+  return groups
+}
+
+export function extractPsdOutfits(manifest: PsdLayerManifest): PsdOutfit[] {
+  const choices = new Map(outfitGroups(manifest).flatMap(g => g.choices).map(c => [c.layerId, c]))
+  return manifest.layers.flatMap(l => choices.get(l.id) ?? [])
+}
+
+// The original rig has already generated all poses. Replace only the clothing
+// subtree, resolving its own radio/forced layers once, outside the frame loop.
+export function applyPsdOutfitOverride(manifest: PsdLayerManifest, rig: PsdRig,
+  frames: Map<string, number[]>, outfit: string, images: ReadonlyMap<number, unknown>) {
+  const group = outfitGroups(manifest).find(g => g.choices.some(c => c.id === outfit))
+  if (!group) return
+  const { branch, choices } = group
+  const { layerId: root } = choices.find(c => c.id === outfit)!
+  const { mouth, eyes } = rig
+  const slots = [mouth.group, mouth.closed, mouth.half, mouth.open, eyes.group, eyes.closed, ...(eyes.closedShapes ?? [])]
+  if (slots.some(id => id !== null && branch.has(id))) return
+  // A part switched by an expression (including preset symbols) is not clothing.
+  const neutral = new Set(rig.selections.neutral)
+  for (const selection of Object.values(rig.selections)) {
+    const pose = new Set(selection)
+    for (const id of branch.keys()) if (neutral.has(id) !== pose.has(id)) return
+  }
+  const selected = visibleOutfitLayers(manifest, branch, root, images)
+  if (!selected.length) return
+  for (const [key, ids] of frames) {
+    const keep = new Set(ids.filter(id => !branch.has(id)))
+    for (const l of selected) keep.add(l.id)
+    frames.set(key, manifest.layers.filter(l => keep.has(l.id)).map(l => l.id))
+  }
 }

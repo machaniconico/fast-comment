@@ -36,6 +36,11 @@ async function withSettings(t, run, mode = 'settings', initialConfig) {
   await run(page);
 }
 
+async function openCharacter(section, name) {
+  const toggle = section.getByRole('button', { name: name + 'の詳細', exact: true });
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+}
+
 const save = page => page.getByRole('button', { name: '設定を保存', exact: true });
 const importButton = page => page.locator('.portability').filter({ has: page.locator('#settings-import-json') }).getByRole('button', { name: 'テキストから読込' });
 const services = [
@@ -58,6 +63,7 @@ test('mascot setup checks VOICEVOX and preserves the global speaker with the con
   await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
   // 設定画面の自動確認と、マスコットの初回確認・再確認を区別する。
   const beforeSetup = await page.evaluate(() => window.mock.voicevoxRequests.length);
+  await openCharacter(section, 'ずんだもん');
   const row = section.getByRole('group', { name: 'ずんだもん' });
   const show = row.getByRole('button', { name: '表示する' });
   assert.equal(await show.isDisabled(), true);
@@ -125,9 +131,11 @@ for (const [character, name, id, label, url] of [
     await page.evaluate(id => {
       window.mock.voicevoxProbe = { speakers: [{ id: 3, name: 'ずんだもん' }, { id, name: '別の話者' }] };
     }, id);
+    await openCharacter(section, 'ずんだもん');
     await section.getByRole('button', { name: 'ずんだもん セットアップ' }).click();
     await section.getByText('接続OK（ずんだもん話者ID=3あり）').waitFor();
     await section.getByRole('button', { name: 'VOICEVOX を使う' }).click();
+    await openCharacter(section, name);
     await section.getByRole('button', { name: name + ' セットアップ' }).click();
     await section.getByText(`${name}のセットアップ`, { exact: true }).waitFor();
     await section.getByText(`接続OK（${name}話者ID=${id}なし）`).waitFor();
@@ -147,6 +155,7 @@ for (const [character, name, id, label, url] of [
 test('mascot restores failed toggles and hides on OFF even without events', async t => withSettings(t, async page => {
   const section = page.locator('#settings-mascot');
   await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
+  await openCharacter(section, '春日部つむぎ');
   const row = section.getByRole('group', { name: '春日部つむぎ' });
   const toggle = row.getByLabel('春日部つむぎを有効にする');
   const show = row.getByRole('button', { name: '表示する' });
@@ -173,6 +182,7 @@ test('mascot Live2D requires consent and keeps the immediate selection on save',
   const section = page.locator('#settings-mascot');
   await section.getByRole('button', { name: 'マスコット（Live2D・PSD）' }).click();
   await section.getByLabel('ずんだもんを有効にする').check();
+  await openCharacter(section, 'ずんだもん');
   await section.getByRole('button', { name: 'ずんだもん セットアップ' }).click();
   await section.getByText('Cubism Core 5-r.5 · 未導入').waitFor();
   const install = section.getByRole('button', { name: /Cubism Core/ });
@@ -186,6 +196,7 @@ test('mascot Live2D requires consent and keeps the immediate selection on save',
   assert.equal(id, '550e8400-e29b-41d4-a716-446655440000');
   assert.equal((await saveSettings(page)).live2d.modelIds.zundamon, id);
   assert.deepEqual(await page.evaluate(() => window.mock.baseRevisions), [2]);
+  await openCharacter(section, '四国めたん');
   await section.locator('#model-metan').selectOption(id);
   await page.waitForFunction(() => window.mock.saved.live2d.modelIds.metan !== null);
   await page.evaluate(() => { window.confirm = text => { window.confirmText = text; return true; }; });
@@ -203,6 +214,8 @@ test('TTS のモデル取得とキャラクター別の確認・保存が 460px 
   const backend = section.getByLabel('バックエンド', { exact: true });
   const models = backend.locator('optgroup[label="VOICEVOX モデル"] option');
   const fetchModels = section.getByRole('button', { name: '接続・モデル取得' });
+  await openCharacter(section, 'ずんだもん');
+  await openCharacter(section, '四国めたん');
   const zundamon = section.getByLabel('ずんだもんのVOICEVOX話者');
   const metan = section.getByLabel('四国めたんのVOICEVOX話者');
   const checkZundamon = section.getByRole('button', { name: 'ずんだもんの接続確認' });
@@ -265,6 +278,7 @@ test('AivisSpeech のモデル一覧を維持したままキャラの VOICEVOX �
   await page.evaluate(() => {
     window.mock.voicevoxProbe = { version: 'test', speakers: [{ id: 3, name: 'ずんだもん', style: 'ノーマル' }] };
   });
+  await openCharacter(section, 'ずんだもん');
   await section.getByRole('button', { name: 'ずんだもんの接続確認' }).click();
   await section.getByRole('status', { name: 'ずんだもんの接続結果' }).filter({ hasText: '接続OK' }).waitFor();
   assert.deepEqual(await models.allTextContents(), ['AivisSpeech(ノーマル) [100]']);
@@ -353,6 +367,7 @@ test(`mascot keeps a newer visibility event and exposes window actions by pointe
 
 test('mascot flip previews only one row, rejects stale events and survives a failed save', async t => withSettings(t, async page => {
   await openSettingsTab(page);
+  await openCharacter(page.locator('#settings-mascot'), '四国めたん');
   const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
   const flip = row.getByLabel('左右反転');
   await row.getByLabel('四国めたんを有効にする').check();
@@ -400,6 +415,7 @@ test('mascot flip previews only one row, rejects stale events and survives a fai
 for (const [field, label] of [['alwaysOnTop', '既定で最前面'], ['flipX', '左右反転']]) {
   test(`rapid mascot ${field} ON then OFF previews both values and restores manual ON`, async t => withSettings(t, async page => {
     await openSettingsTab(page);
+    await openCharacter(page.locator('#settings-mascot'), '四国めたん');
     const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
     const toggle = row.getByLabel(label);
     const windowValue = () => page.evaluate(field => mock.mascot.windows.find(row => row.character === 'metan')[field], field);
@@ -448,6 +464,7 @@ for (const [field, label] of [['alwaysOnTop', '既定で最前面'], ['flipX', '
 
 test('mascot flip returning to saved OFF keeps its explicit preview behind a held sound preview', async t => withSettings(t, async page => {
   await openSettingsTab(page);
+  await openCharacter(page.locator('#settings-mascot'), '四国めたん');
   const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
   const flip = row.getByLabel('左右反転');
   const notify = page.locator('#notify-sound');
@@ -497,6 +514,7 @@ test('mascot flip returning to saved OFF keeps its explicit preview behind a hel
 
 test('mascot flip applies ON then OFF across held replies after an applied OFF and manual ON', async t => withSettings(t, async page => {
   await openSettingsTab(page);
+  await openCharacter(page.locator('#settings-mascot'), '四国めたん');
   const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
   const flip = row.getByLabel('左右反転');
   const notify = page.locator('#notify-sound');
@@ -572,6 +590,7 @@ test('mascot flip applies ON then OFF across held replies after an applied OFF a
 for (const interruption of ['volume autosave', 'invalid NG regex']) {
   test(`mascot flip reapplies OFF after coalescing ON and OFF during ${interruption}`, async t => withSettings(t, async page => {
     await openSettingsTab(page);
+    await openCharacter(page.locator('#settings-mascot'), '四国めたん');
     const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
     const flip = row.getByLabel('左右反転');
     const notify = page.locator('#notify-sound');
@@ -653,6 +672,7 @@ for (const interruption of ['volume autosave', 'invalid NG regex']) {
 for (const finish of ['discard', 'save']) {
   test(`returning mascot toggles to saved OFF restores manual ON on ${finish}`, async t => withSettings(t, async page => {
     await openSettingsTab(page);
+    await openCharacter(page.locator('#settings-mascot'), '四国めたん');
     const row = page.locator('#settings-mascot').getByRole('group', { name: '四国めたん' });
     const flip = row.getByLabel('左右反転');
     const pin = row.getByLabel('既定で最前面');
@@ -2382,6 +2402,188 @@ async function watchDraftBar(page) {
   });
 }
 
+test('mascot PSD details cache shared outfits and preview and save only the edited character', async t => {
+  const { writePsd } = await import('ag-psd');
+  const raster = (name, hidden = false) => ({
+    name, hidden, imageData: { width: 1, height: 1, data: new Uint8ClampedArray([80, 90, 100, 255]) },
+  });
+  const psd = '立ち絵.psd';
+  const ids = {
+    clothes: '550e8400-e29b-41d4-a716-446655440000',
+    delayed: '550e8400-e29b-41d4-a716-446655440001',
+    empty: '550e8400-e29b-41d4-a716-446655440002',
+    live2d: '550e8400-e29b-41d4-a716-446655440003',
+  };
+  const summer = '["服装","*夏服"]';
+  const winter = '["服装","*冬服"]';
+  const removed = '["服装","*廃止された衣装"]';
+  const clothes = writePsd({ width: 2, height: 2, children: [
+    raster('体'), { name: '服装', children: [raster('*夏服'), raster('*冬服', true)] },
+  ] });
+  const obsolete = writePsd({ width: 2, height: 2, children: [
+    raster('体'), { name: '服装', children: [raster('*旧衣装'), raster('*予備', true)] },
+  ] });
+  const empty = writePsd({ width: 2, height: 2, children: [raster('体')] });
+
+  await withSettings(t, async page => {
+    await page.getByRole('tab', { name: '設定', exact: true }).waitFor();
+    await page.evaluate(() => {
+      const original = navigator.userAgent;
+      Object.defineProperty(navigator, 'userAgent', { get: () => original + ' Windows' });
+    });
+    const models = Object.entries(ids).map(([name, id]) => ({
+      id, name, kind: name === 'live2d' ? 'live2d' : 'psd', psd, files: { [psd]: 'registered-digest' },
+    }));
+    await page.evaluate(models => { mock.models = models; }, models);
+    const requests = [];
+    let releaseDelayed;
+    const delayed = new Promise(resolve => { releaseDelayed = resolve; });
+    t.after(releaseDelayed);
+    const sendPsd = (route, bytes) => route.fulfill({
+      body: Buffer.from(bytes), contentType: 'application/octet-stream',
+      headers: { 'access-control-allow-origin': '*' },
+    });
+    await page.route('http://live2d.localhost/models/**', async route => {
+      const [, , model, file] = new URL(route.request().url()).pathname.split('/');
+      assert.equal(decodeURIComponent(file), psd);
+      requests.push(model);
+      if (model === ids.delayed) {
+        await delayed;
+        await sendPsd(route, obsolete).catch(() => {});
+      } else if (model === ids.empty && requests.filter(id => id === model).length === 1) {
+        await route.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' } });
+      } else {
+        assert.ok(model === ids.clothes || model === ids.empty);
+        await sendPsd(route, model === ids.clothes ? clothes : empty);
+      }
+    });
+
+    await openSettingsTab(page);
+    const section = page.locator('#settings-mascot');
+    const row = id => section.locator(`[data-mascot-character="${id}"]`);
+    const toggle = id => row(id).locator('#mascot-toggle-' + id);
+    const outfit = id => row(id).locator('#psd-outfit-' + id);
+    const outfitStatus = id => row(id).locator('#outfit-status-' + id);
+    const waitForChoices = id => outfit(id).locator('option').filter({ hasText: '冬服' }).waitFor({ state: 'attached' });
+    assert.equal(await section.locator('[data-mascot-character]').count(), 8);
+    assert.equal(await section.locator('[id^=mascot-detail-][hidden]').count(), 8);
+    assert.deepEqual(requests, []);
+
+    await toggle('zundamon').press('Enter');
+    await toggle('metan').press('Space');
+    await waitForChoices('zundamon');
+    await waitForChoices('metan');
+    assert.deepEqual(requests, [ids.clothes]);
+    assert.deepEqual(await outfit('zundamon').locator('option').allTextContents(), ['PSD の既定', '夏服', '冬服']);
+    assert.equal(await outfit('zundamon').inputValue(), summer);
+    await outfitStatus('metan').filter({ hasText: '設定済みの衣装が見つかりません' }).waitFor();
+    assert.equal(await outfit('metan').isEnabled(), true);
+    assert.equal(await outfit('metan').inputValue(), 'missing');
+    await toggle('zundamon').press('Space');
+    await toggle('zundamon').press('Enter');
+    assert.equal(await outfit('zundamon').inputValue(), summer);
+    assert.deepEqual(requests, [ids.clothes]);
+
+    await toggle('no7').click();
+    await outfitStatus('no7').filter({ hasText: '現在のモデルでは未適用' }).waitFor();
+    assert.equal(await outfit('no7').isDisabled(), true);
+    const delayedRequest = page.waitForRequest(request => request.url().includes(`/models/${ids.delayed}/`));
+    await toggle('tsumugi').click();
+    await delayedRequest;
+    await outfitStatus('tsumugi').filter({ hasText: '衣装候補を読み込み中' }).waitFor();
+    await toggle('yukari').click();
+    assert.deepEqual(requests, [ids.clothes, ids.delayed]);
+    await row('tsumugi').locator('#model-tsumugi').selectOption(ids.clothes);
+    releaseDelayed();
+    await waitForChoices('tsumugi');
+    assert.deepEqual(await outfit('tsumugi').locator('option').allTextContents(), ['PSD の既定', '夏服', '冬服']);
+
+    await outfitStatus('yukari').filter({ hasText: '衣装候補を読み込めませんでした' }).waitFor();
+    assert.doesNotMatch(await outfitStatus('yukari').innerText(), /見つかりません/);
+    assert.equal(await row('yukari').getByRole('button', { name: '既定に戻す' }).isEnabled(), true);
+    await row('yukari').getByRole('button', { name: '再試行' }).click();
+    await outfitStatus('yukari').filter({ hasText: '選べる衣装がありません' }).waitFor();
+    assert.match(await outfitStatus('yukari').innerText(), /設定済みの衣装が見つかりません/);
+    assert.equal(await outfit('yukari').isDisabled(), true);
+    assert.equal(await toggle('yukari').evaluate(el => el === document.activeElement), true);
+    await toggle('yukari').click();
+    await toggle('yukari').click();
+    assert.equal(requests.filter(id => id === ids.empty).length, 2);
+    assert.equal(await page.evaluate(() => mock.previews.length), 0);
+    assert.equal(await page.evaluate(() => mock.writes.length), 0);
+
+    const expression = row('zundamon').locator('#default-expression-zundamon');
+    assert.equal(await expression.inputValue(), 'neutral');
+    assert.deepEqual(await expression.locator('option').allTextContents(),
+      ['通常', '喜び', '考え中', '笑い', '驚き', '悲しみ', '困り', '怒り', '照れ']);
+    await row('zundamon').getByText(/適用には.*表情の変化を有効にする/).waitFor();
+    await expression.selectOption('shy');
+    await outfit('zundamon').selectOption(winter);
+    await page.evaluate(() => mock.flushPreview());
+    assert.deepEqual(await page.evaluate(() => mock.patch), {
+      mascot: { characters: { zundamon: { defaultExpression: 'shy', psdOutfit: winter } } },
+    });
+
+    await draftBar(page).getByRole('button', { name: '元に戻す' }).click();
+    await page.waitForFunction(() => mock.sync.kind === 'clear');
+    assert.equal(await expression.inputValue(), 'neutral');
+    assert.equal(await outfit('zundamon').inputValue(), summer);
+    assert.equal((await saved(page)).live2d.modelIds.tsumugi, ids.clothes);
+
+    await expression.selectOption('angry');
+    await outfit('zundamon').selectOption('');
+    await page.evaluate(() => mock.flushPreview());
+    assert.deepEqual(await page.evaluate(() => mock.patch), {
+      mascot: { characters: { zundamon: { defaultExpression: 'angry', psdOutfit: null } } },
+    });
+    await row('yukari').getByRole('button', { name: '既定に戻す' }).click();
+    assert.equal(await toggle('yukari').evaluate(el => el === document.activeElement), true);
+    await page.evaluate(() => mock.flushPreview());
+    assert.deepEqual(await page.evaluate(() => mock.patch.mascot.characters.yukari), { psdOutfit: null });
+    await outfit('metan').selectOption(winter);
+    await page.evaluate(() => { mock.updateError = 'io'; });
+    await save(page).click();
+    await draftBar(page).getByText(/設定を保存できませんでした/).waitFor();
+    assert.equal(await expression.inputValue(), 'angry');
+    assert.equal(await outfit('zundamon').inputValue(), '');
+    assert.equal((await saved(page)).mascot.characters.zundamon.psdOutfit, summer);
+    await page.evaluate(() => { mock.updateError = null; });
+    const config = await saveSettings(page);
+    assert.equal(config.mascot.characters.zundamon.defaultExpression, 'angry');
+    assert.equal(config.mascot.characters.zundamon.psdOutfit, null);
+    assert.equal(config.mascot.characters.yukari.psdOutfit, null);
+    assert.equal(config.mascot.characters.metan.psdOutfit, winter);
+    assert.equal(config.mascot.characters.no7.psdOutfit, removed);
+
+    const beforeRedetect = requests.filter(id => id === ids.clothes).length;
+    await row('zundamon').locator('#setup-zundamon').click();
+    await section.getByRole('button', { name: '再検出', exact: true }).click();
+    await waitForChoices('zundamon');
+    assert.equal(requests.filter(id => id === ids.clothes).length, beforeRedetect + 1);
+    await section.getByRole('dialog').getByRole('button', { name: '閉じる', exact: true }).click();
+
+    await page.getByRole('tab', { name: /コメント/ }).first().click();
+    await openSettingsTab(page);
+    await toggle('zundamon').click();
+    await waitForChoices('zundamon');
+    assert.equal(await expression.inputValue(), 'angry');
+    assert.equal(await outfit('zundamon').inputValue(), '');
+    await row('zundamon').locator('#setup-zundamon').click();
+    await section.getByRole('dialog').getByText('clothes [PSD]', { exact: false }).locator('..')
+      .getByRole('button', { name: '削除', exact: true }).click();
+    await row('zundamon').locator('#model-zundamon option:checked[value=""]').waitFor({ state: 'attached' });
+    assert.equal(await outfit('zundamon').isDisabled(), true);
+    assert.equal(await outfit('zundamon').locator('option').count(), 1);
+    assert.equal((await saved(page)).live2d.modelIds.metan, null);
+  }, 'app', {
+    live2d: { modelIds: { zundamon: ids.clothes, metan: ids.clothes, tsumugi: ids.delayed, yukari: ids.empty, no7: ids.live2d } },
+    mascot: { expressionsEnabled: false, characters: {
+      zundamon: { psdOutfit: summer }, metan: { psdOutfit: removed },
+      yukari: { psdOutfit: removed }, no7: { psdOutfit: removed },
+    } },
+  });
+});
+
 test('One header speaker opens both the TTS toggle and volume slider', async t => withSettings(t, async page => {
   const header = page.locator('header.app-header');
   const button = ttsMenuButton(page);
@@ -2945,6 +3147,7 @@ test('new mascots recognize VOICEVOX style IDs with different speaker names', as
     await page.evaluate(id => {
       window.mock.voicevoxProbe = { speakers: [{ id, name: 'エンジン側の表記' }] };
     }, id);
+    await openCharacter(section, name);
     await section.getByRole('button', { name: name + ' セットアップ' }).click();
     await section.getByText(`接続OK（${name}話者ID=${id}あり）`).waitFor();
   }

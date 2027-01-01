@@ -1653,9 +1653,58 @@ impl Default for MascotConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "String")]
+pub enum MascotExpression {
+    #[default]
+    Neutral,
+    Happy,
+    Thinking,
+    Laugh,
+    Surprised,
+    Sad,
+    Worried,
+    Angry,
+    Shy,
+}
+
+impl TryFrom<String> for MascotExpression {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "neutral" => Ok(Self::Neutral),
+            "happy" => Ok(Self::Happy),
+            "thinking" => Ok(Self::Thinking),
+            "laugh" => Ok(Self::Laugh),
+            "surprised" => Ok(Self::Surprised),
+            "sad" => Ok(Self::Sad),
+            "worried" => Ok(Self::Worried),
+            "angry" => Ok(Self::Angry),
+            "shy" => Ok(Self::Shy),
+            _ => Err("未知のマスコット表情です"),
+        }
+    }
+}
+
+fn normalize_psd_outfit(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
+}
+
+fn deserialize_psd_outfit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.as_deref().and_then(normalize_psd_outfit))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MascotSlotConfig {
+    pub default_expression: MascotExpression,
+    #[serde(deserialize_with = "deserialize_psd_outfit", skip_serializing_if = "Option::is_none")]
+    pub psd_outfit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tts_backend: Option<TtsBackendKind>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -1693,6 +1742,8 @@ impl AppConfig {
 impl Default for MascotSlotConfig {
     fn default() -> Self {
         Self {
+            default_expression: MascotExpression::Neutral,
+            psd_outfit: None,
             tts_backend: None,
             enabled: false,
             show_on_startup: false,
@@ -1924,16 +1975,10 @@ impl AppConfig {
                     enabled: id.is_some(),
                     show_on_startup: flag("showOnStartup", false)?,
                     always_on_top: flag("alwaysOnTop", true)?,
-                    flip_x: false,
-                    voicevox_speaker_id: None,
-                    assistant_seika_cid: None,
+                    ..Default::default()
                 };
                 let mut rows = MascotCharacters::default();
-                for key in MascotId::ALL {
-                    if key == id.unwrap_or(MascotId::Zundamon) {
-                        rows[key] = slot;
-                    }
-                }
+                rows[id.unwrap_or(MascotId::Zundamon)] = slot;
                 value["mascot"]["characters"] = json!(rows);
             }
             if let Some(model) = legacy_model {
@@ -2178,6 +2223,8 @@ impl AppConfig {
         self.log.normalize();
         self.tts.options.normalize();
         for id in MascotId::ALL {
+            let outfit = &mut self.mascot.characters[id].psd_outfit;
+            *outfit = outfit.as_deref().and_then(normalize_psd_outfit);
             let model = &mut self.live2d.model_ids[id];
             *model = model.as_deref().and_then(normalize_live2d_model_id);
         }
@@ -3290,12 +3337,66 @@ mod tests {
     }
 
     #[test]
+    fn mascot_appearance_roundtrip_and_limits() {
+        use serde_json::json;
+        for face in [
+            "neutral",
+            "happy",
+            "thinking",
+            "laugh",
+            "surprised",
+            "sad",
+            "worried",
+            "angry",
+            "shy",
+        ] {
+            let value = json!({"defaultExpression":face, "psdOutfit":"  Ａb衣  "});
+            let row: MascotSlotConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(json!(row)["defaultExpression"], face);
+            assert_eq!(row.psd_outfit.as_deref(), Some("Ａb衣"));
+            assert_eq!(
+                serde_json::from_value::<MascotSlotConfig>(json!(row)).unwrap(),
+                row
+            );
+        }
+        let limit = "🌸".repeat(64);
+        for (input, expected) in [
+            (format!(" {limit} "), Some(limit.clone())),
+            (format!("{limit}a"), None),
+            ("　 ".into(), None),
+            ("\tA".into(), None),
+            ("B\n".into(), None),
+            ("a\u{85}b".into(), None),
+        ] {
+            let row: MascotSlotConfig = serde_json::from_value(json!({"psdOutfit":input})).unwrap();
+            assert_eq!(row.psd_outfit, expected);
+            assert_eq!(json!(row).get("psdOutfit").is_some(), expected.is_some());
+            let mut cfg = AppConfig::default();
+            cfg.mascot.characters.hau.psd_outfit = Some(input);
+            cfg.normalize_all();
+            assert_eq!(cfg.mascot.characters.hau.psd_outfit, expected);
+        }
+        for bad in [
+            json!({"defaultExpression":"unknown"}),
+            json!({"defaultExpression":{"happy":null}}),
+            json!({"defaultExpression":null}),
+            json!({"defaultExpression":1}),
+            json!({"psdOutfit":false}),
+        ] {
+            assert!(serde_json::from_value::<AppConfig>(
+                json!({"mascot":{"characters":{"hau":bad}}})
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn mascot_and_live2d_default_in_legacy_config() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(AppConfig::path_in(dir.path()), r#"{"channels":[]}"#).unwrap();
         let config = AppConfig::load(dir.path()).unwrap();
         for id in MascotId::ALL {
-            let slot = config.mascot.characters[id];
+            let slot = &config.mascot.characters[id];
             assert!(!slot.enabled && !slot.show_on_startup && slot.always_on_top);
             assert_eq!(slot.voicevox_speaker_id, None);
             assert_eq!(config.live2d.model_ids[id], None);
@@ -3313,7 +3414,7 @@ mod tests {
         let saved = serde_json::to_value(&config).unwrap();
         assert_eq!(
             saved["mascot"]["characters"]["zundamon"],
-            serde_json::json!({"enabled":true,"showOnStartup":true,"alwaysOnTop":false,"flipX":false})
+            serde_json::json!({"enabled":true,"showOnStartup":true,"alwaysOnTop":false,"flipX":false,"defaultExpression":"neutral"})
         );
         assert_eq!(saved["mascot"].as_object().unwrap().len(), 4);
         assert_eq!(saved["mascot"]["expressionsEnabled"], true);

@@ -155,3 +155,10 @@ test('SEIKA-PATHS keeps raw local paths in the full candidate only', () => {
   assert.deepEqual(projectPreview({ tts: { options: paths } }), {});
   assert.equal(saved.tts.options.assistantSeikaPath, undefined);
 });
+
+test('all mascot rows project a changed expression and explicit outfit removal', () => {
+  for (const id of ['zundamon', 'metan', 'tsumugi', 'yukari', 'no7', 'zunko', 'mochiko', 'hau']) {
+    const patch = { mascot: { characters: { [id]: { defaultExpression: 'shy', psdOutfit: null } } } };
+    assert.deepEqual(projectPreview(diffSettings({ mascot: { characters: { [id]: { psdOutfit: 'A' } } } }, patch)), patch);
+  }
+});

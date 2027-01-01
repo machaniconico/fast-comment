@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { writePsd, type Layer } from 'ag-psd'
 import { acceptFrame } from '../live2d/paramMapping.ts'
-import { decodePsd } from './decode.ts'
-import { inferPsdRig, advancePsdMouthStage, createPsdMouthStageTracker } from './rig.ts'
+import { decodePsd, readPsdManifest } from './decode.ts'
+import { applyPsdOutfitOverride, extractPsdOutfits, inferPsdRig, advancePsdMouthStage, createPsdMouthStageTracker } from './rig.ts'
 import { detectNo7, detectZunko, detectMochiko, detectHau, detectSakamotoTsumugi, detectSakamotoZundamonV3 } from './rigPresets.ts'
-import { computePsdMotion, createPsdAnimation } from './runtime.ts'
+import { computePsdMotion, createPsdAnimation, mountPsdModel } from './runtime.ts'
 
 const raster = (name: string, hidden = false): Layer => ({
   name, hidden, imageData: { width: 1, height: 1, data: new Uint8ClampedArray([100, 80, 60, 255]) }
@@ -16,6 +16,8 @@ const group = (name: string, ...names: string[]): Layer => ({
 function fixture(children: Layer[]) {
   const bytes = writePsd({ width: 2, height: 2, children })
   const { manifest, frames } = decodePsd(bytes)
+  assert.equal(frames.size, 54)
+  assert.deepEqual(decodePsd(bytes, 'unknown').frames, frames)
   const path = (id: number) => manifest.layers[id - 1].path.join('/')
   const layers = (key: string) => frames.get(key)!.map(path)
   return { manifest, layers, path }
@@ -469,7 +471,23 @@ for (const spec of portraitCases) {
     add(eye + '/' + blink)
     add(mouth + '/' + half)
     add(mouth + '/' + open)
+    if (detect === detectMochiko) {
+      add('服装/私服/上着', true)
+      children.find(l => l.name === '服装')!.children![1].hidden = true
+    }
     const { layers, manifest, path } = fixture(children)
+    if (detect === detectHau || detect === detectMochiko) {
+      const choices = extractPsdOutfits(manifest)
+      const hau = detect === detectHau
+      assert.deepEqual(choices.map(c => c.label), hau ? ['標準防護具', 'いつもの服'] : ['ノーマル', '私服'])
+      assert.equal(choices[0].groupId === null, hau)
+      const changed = decodePsd(writePsd({ width: 2, height: 2, children }), choices[1].id)
+      for (const [key, ids] of changed.frames) {
+        const outside = (p: string) => !/^(服装|\*標準防護具|\*いつもの服)\//.test(p)
+        assert.deepEqual(ids.map(path).filter(outside), layers(key).filter(outside))
+        assert.deepEqual(ids.map(path).filter(p => !outside(p)), [hau ? '*いつもの服/*基本' : '服装/私服/上着'])
+      }
+    }
     for (const other of portraitCases) assert.equal(other.detect(manifest), other.detect === detect)
     for (const [expression, b, eyes, m] of poses) {
       for (const [stage, name] of [m, half, open].entries()) {
@@ -511,3 +529,401 @@ for (const spec of portraitCases) {
     assert.deepEqual(selected.filter(p => p.startsWith(eye + '/')).sort(), poses[0][2].map(n => eye + '/' + n).sort())
   })
 }
+
+test('PSD reads the latest base without restarting blink or speech clocks', () => {
+  let enabled = true
+  let base: 'worried' | 'shy' = 'worried'
+  const sample = createPsdAnimation(0, () => 0, () => enabled, 'yukari', () => base)
+  const state = acceptFrame({ sequence: 0 }, { sequence: 1, generation: 1, reactions: ['laugh'],
+    lipSync: { utteranceId: 'a', positionMs: 0, amplitudes: Array(100).fill(255) } }, 1, 1900)
+  assert.equal(sample(state, 1900).key, 'worried:2:false')
+  base = 'shy'
+  assert.equal(sample(state, 2800).key, 'laugh:2:false')
+  assert.equal(sample(state, 3000).key, 'shy:2:true')
+  enabled = false
+  const nod = acceptFrame(state, { sequence: 2, generation: 1, reactions: ['happy'] }, 1, 3001, false)
+  assert.equal(sample(nod, 3010).key, 'neutral:2:true')
+  enabled = true
+  assert.equal(sample(nod, 3020).key, 'shy:2:true')
+})
+
+test('an outfit clipped without a base is undrawable in both PSD manifests', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '服', children: [{ ...raster('*A'), clipping: true }, raster('*B')] }
+  ] })
+  const decoded = decodePsd(bytes)
+  for (const manifest of [readPsdManifest(bytes), decoded.manifest]) {
+    const orphan = manifest.layers.find(l => l.name === '*A')!
+    assert.deepEqual([orphan.bounds.width, orphan.bounds.height], [0, 0])
+    assert.equal(decoded.images.has(orphan.id), false)
+    assert.deepEqual(extractPsdOutfits(manifest), [])
+  }
+})
+
+test('descendants of an outfit group clipped without a base are undrawable', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '服', children: [
+      { name: '*A', clipping: true, hidden: true, children: [
+        { name: 'inner', children: [raster('orphan')] }
+      ] },
+      { name: '*B', children: [raster('cloth')] }
+    ] }
+  ] })
+  const original = decodePsd(bytes)
+  const changed = decodePsd(bytes, '["服","*A"]')
+  for (const manifest of [readPsdManifest(bytes), changed.manifest]) {
+    const orphan = manifest.layers.find(l => l.name === 'orphan')!
+    assert.deepEqual([orphan.bounds.width, orphan.bounds.height], [0, 0])
+    assert.equal(changed.images.has(orphan.id), false)
+    assert.deepEqual(extractPsdOutfits(manifest), [])
+  }
+  assert.deepEqual(changed.frames, original.frames)
+  for (const ids of changed.frames.values()) {
+    assert.deepEqual(ids.map(id => changed.manifest.layers[id - 1].path), [['服', '*B', 'cloth']])
+  }
+})
+
+test('a clipped group cannot supply drawable outfit descendants', () => {
+  for (const withCloth of [false, true]) {
+    const bytes = writePsd({ width: 2, height: 2, children: [
+      { name: '服', children: [raster('*A'), {
+        name: '*B', hidden: true, children: [
+          raster('base', true), { name: 'clip', clipping: true, children: [raster('shine')] },
+          ...(withCloth ? [raster('cloth')] : [])
+        ]
+      }] }
+    ] })
+    const original = decodePsd(bytes)
+    const changed = decodePsd(bytes, '["服","*B"]')
+    for (const manifest of [readPsdManifest(bytes), changed.manifest]) {
+      const clip = manifest.layers.find(l => l.name === 'clip')!
+      assert.equal(clip.clippingBase, manifest.layers.find(l => l.name === 'base')!.id)
+      assert.equal(manifest.layers.find(l => l.name === 'shine')!.bounds.width, 1)
+      assert.deepEqual(extractPsdOutfits(manifest).map(c => c.label), withCloth ? ['A', 'B'] : [])
+    }
+    assert.equal(changed.frames.size, 54)
+    if (!withCloth) assert.deepEqual(changed.frames, original.frames)
+    for (const [key, ids] of changed.frames) {
+      assert.deepEqual(ids.map(id => changed.manifest.layers[id - 1].name), [withCloth ? 'cloth' : '*A'], key)
+    }
+  }
+})
+
+test('a forced radio sibling makes an outfit group ambiguous', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '服', children: [raster('*A', true), raster('*B', true), raster('!*C')] }
+  ] })
+  const original = decodePsd(bytes)
+  const changed = decodePsd(bytes, '["服","*B"]')
+  for (const manifest of [readPsdManifest(bytes), changed.manifest]) {
+    assert.deepEqual(extractPsdOutfits(manifest), [])
+  }
+  assert.equal(changed.frames.size, 54)
+  assert.deepEqual(changed.frames, original.frames)
+  for (const [key, ids] of changed.frames) {
+    assert.deepEqual(ids.map(id => changed.manifest.layers[id - 1].name), ['!*C'], key)
+  }
+})
+
+test('an outfit override removes visible flipped siblings from all 54 frames', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '服', children: [
+      raster('*A', true), raster('*B', true), raster('*A:flipx'), raster('!belt:flipx')
+    ] }
+  ] })
+  const choices = extractPsdOutfits(readPsdManifest(bytes))
+  assert.deepEqual(choices.map(c => c.label), ['A', 'B'])
+  const original = decodePsd(bytes)
+  const changed = decodePsd(bytes, choices[1].id)
+  assert.equal(changed.frames.size, 54)
+  for (const [key, ids] of changed.frames) {
+    assert.deepEqual(original.frames.get(key)?.map(id => original.manifest.layers[id - 1].name),
+      ['*A:flipx', '!belt:flipx'], key)
+    assert.deepEqual(ids.map(id => changed.manifest.layers[id - 1].name), ['*B', '!belt:flipx'], key)
+  }
+})
+
+test('an outfit override removes a flipped radio sibling with a different name', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '服', children: [
+      raster('*A', true), raster('*B', true), raster('*C:flipx'), raster('尻尾:flipx')
+    ] }
+  ] })
+  const choices = extractPsdOutfits(readPsdManifest(bytes))
+  assert.deepEqual(choices.map(c => c.label), ['A', 'B'])
+  const original = decodePsd(bytes)
+  const changed = decodePsd(bytes, choices[1].id)
+  assert.equal(changed.frames.size, 54)
+  const names = (ids: number[]) => ids.map(id => changed.manifest.layers[id - 1].name)
+  for (const [key, ids] of changed.frames) {
+    assert.deepEqual(names(original.frames.get(key)!), ['*C:flipx', '尻尾:flipx'], key)
+    assert.deepEqual(names(ids), ['*B', '尻尾:flipx'], key)
+  }
+})
+
+test('Hau outfit override removes the visible flipped armor in all 54 frames', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '*標準防護具', children: [raster('!基本')] },
+    { name: '*いつもの服', hidden: true, children: [raster('casual')] },
+    { name: '*標準防護具:flipx', children: [raster('armor')] },
+    group('!眉', '普通'), group('!口', 'ほほえみ', 'お', 'わあー'),
+    { name: '!目', children: [
+      { name: '*目セット', children: [raster('*基本白目'), group('!黒目', '基本2')] },
+      raster('*閉じ', true)
+    ] }
+  ] })
+  const original = decodePsd(bytes)
+  assert.ok(detectHau(original.manifest))
+  const choices = extractPsdOutfits(readPsdManifest(bytes))
+  assert.deepEqual(choices.map(c => c.label), ['標準防護具', 'いつもの服'])
+  const changed = decodePsd(bytes, choices[1].id)
+  assert.equal(changed.frames.size, 54)
+  const paths = (ids: number[]) => ids.map(id => original.manifest.layers[id - 1].path)
+  for (const [key, ids] of changed.frames) {
+    const before = paths(original.frames.get(key)!)
+    assert.ok(before.some(path => path.join('/') === '*標準防護具:flipx/armor'), key)
+    assert.deepEqual(paths(ids), [['*いつもの服', 'casual'],
+      ...before.filter(path => path[0] !== '*標準防護具:flipx')], key)
+  }
+})
+
+test('outfit overrides preserve flipped layers unrelated to radio and group choices', () => {
+  for (const radio of [true, false]) {
+    const a = radio ? '*A' : 'A'
+    const b = radio ? '*B' : 'B'
+    const bytes = writePsd({ width: 2, height: 2, children: [{ name: '服', children: [
+      { name: a, hidden: radio, children: [raster('old')] },
+      { name: b, hidden: true, children: [raster('new')] },
+      raster(a + ':flipx'), raster('尻尾:flipx'),
+    ] }] })
+    const choices = extractPsdOutfits(readPsdManifest(bytes))
+    assert.deepEqual(choices.map(c => c.label), ['A', 'B'])
+    const original = decodePsd(bytes)
+    const changed = decodePsd(bytes, choices[1].id)
+    assert.equal(changed.frames.size, 54)
+    const names = (ids: number[]) => ids.map(id => changed.manifest.layers[id - 1].name)
+    for (const [key, ids] of changed.frames) {
+      assert.deepEqual(names(original.frames.get(key)!),
+        radio ? [a + ':flipx', '尻尾:flipx'] : ['old', a + ':flipx', '尻尾:flipx'], key)
+      assert.deepEqual(names(ids), ['new', '尻尾:flipx'], key)
+    }
+  }
+})
+
+test('a radio heading or ancestor excludes outfits and overrides', () => {
+  const headingBytes = writePsd({ width: 2, height: 2, children: [group('*服', 'A', 'B')] })
+  assert.deepEqual(extractPsdOutfits(readPsdManifest(headingBytes)), [])
+  assert.deepEqual(decodePsd(headingBytes, '["*服","*B"]').frames, decodePsd(headingBytes).frames)
+
+  const standing = { name: '*立ち', children: [group('服', 'A', 'B')] }
+  const seated = { name: '*座り', children: [raster('body')] }
+  for (const nested of [false, true]) {
+    const poses = [standing, seated]
+    const children = nested ? [{ name: 'ポーズ', children: poses }] : poses
+    const prefix = nested ? ['ポーズ'] : []
+    const bytes = writePsd({ width: 2, height: 2, children })
+    const original = decodePsd(bytes)
+    for (const ids of original.frames.values()) {
+      assert.deepEqual(ids.map(id => original.manifest.layers[id - 1].path), [[...prefix, '*座り', 'body']])
+    }
+    assert.deepEqual(extractPsdOutfits(readPsdManifest(bytes)), [])
+    const outfit = JSON.stringify([...prefix, '*立ち', '服', '*B'])
+    assert.deepEqual(decodePsd(bytes, outfit).frames, original.frames)
+
+    poses.reverse()
+    const standingBytes = writePsd({ width: 2, height: 2, children })
+    assert.deepEqual(extractPsdOutfits(readPsdManifest(standingBytes)), [])
+    const changed = decodePsd(standingBytes, outfit)
+    assert.deepEqual(changed.frames, decodePsd(standingBytes).frames)
+    assert.equal(changed.frames.size, 54)
+    for (const ids of changed.frames.values()) {
+      assert.deepEqual(ids.map(id => changed.manifest.layers[id - 1].path), [[...prefix, '*立ち', '服', '*A']])
+    }
+  }
+})
+
+test('mouth priority blocks outfit choices and overrides under a losing radio pose', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '*座り', children: [{ name: '口', children: [raster('閉')] }] },
+    { name: '*立ち', children: [group('服', 'A', 'B')] }
+  ] })
+  const original = decodePsd(bytes)
+  assert.equal(original.frames.size, 54)
+  for (const [key, ids] of original.frames) {
+    assert.deepEqual(ids.map(id => original.manifest.layers[id - 1].path), [['*座り', '口', '閉']], key)
+  }
+  assert.deepEqual(extractPsdOutfits(readPsdManifest(bytes)), [])
+  assert.deepEqual(decodePsd(bytes, '["*立ち","服","*B"]').frames, original.frames)
+})
+
+test('outfits under a radio pose stay unchanged across mouth frames', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '*座り', children: [raster('口閉'), group('服', 'A', 'B')] },
+    { name: '*立ち', children: [raster('口開', true)] }
+  ] })
+  assert.deepEqual(extractPsdOutfits(readPsdManifest(bytes)), [])
+  const original = decodePsd(bytes)
+  const changed = decodePsd(bytes, '["*座り","服","*B"]')
+  assert.equal(changed.frames.size, 54)
+  assert.deepEqual(changed.frames, original.frames)
+  const paths = (ids: number[]) => ids.map(id => original.manifest.layers[id - 1].path)
+  for (const [key, ids] of changed.frames) {
+    const closed = key.split(':')[1] === '0'
+    const standing = [['*立ち', '口開']]
+    assert.deepEqual(paths(ids),
+      closed ? [['*座り', '口閉'], ['*座り', '服', '*A']] : standing, key)
+  }
+})
+
+test('an outfit outside the canvas is omitted and selection keeps the original frames', () => {
+  const bytes = writePsd({ width: 2, height: 2, children: [
+    { name: '服', children: [raster('*A'), { ...raster('*B', true), left: 4 }] }
+  ] })
+  const original = decodePsd(bytes)
+  const changed = decodePsd(bytes, '["服","*B"]')
+  assert.deepEqual(changed.frames, original.frames)
+  assert.deepEqual(changed.images, original.images)
+  for (const manifest of [readPsdManifest(bytes), changed.manifest]) {
+    assert.deepEqual(manifest.layers.find(l => l.name === '*B')?.bounds,
+      { left: 4, top: 0, width: 1, height: 1 })
+    assert.deepEqual(extractPsdOutfits(manifest), [])
+  }
+})
+
+test('outfit paths, sibling isolation, nested radios, hidden variants, forced parts and clips', () => {
+  const children = [
+    raster('body'),
+    { name: 'Ａ/B', children: [group('!ＯｕｔｆｉｔＳ', 'same', 'blue')] },
+    { name: '衣装', children: [
+      { name: '*same', children: [raster('shirt')] },
+      { name: '*blue', hidden: true, children: [
+        raster('cloth'), { ...raster('highlight'), clipping: true },
+        raster('hidden', true), { ...raster('orphan'), clipping: true },
+        raster('!pin', true), raster('!pin:flipx', true),
+        { name: 'folds', children: [raster('*a'), raster('*b'), raster('*c', true)] },
+        { name: 'draft', hidden: true, children: [raster('!secret', true)] },
+      ] },
+      raster('*blue:flipx', true), raster('!belt'),
+    ] }
+  ]
+  const bytes = writePsd({ width: 2, height: 2, children })
+  const meta = readPsdManifest(bytes)
+  const original = decodePsd(bytes)
+  assert.deepEqual(meta, original.manifest)
+  const choices = extractPsdOutfits(meta)
+  assert.deepEqual(choices.map(c => JSON.parse(c.id)), [
+    ['Ａ/B', '!ＯｕｔｆｉｔＳ', '*same'], ['Ａ/B', '!ＯｕｔｆｉｔＳ', '*blue'], ['衣装', '*same'], ['衣装', '*blue']
+  ])
+  assert.deepEqual(decodePsd(bytes, choices[3].id.toUpperCase()).frames, original.frames)
+  const changed = decodePsd(bytes, choices[3].id)
+  for (const ids of changed.frames.values()) {
+    assert.deepEqual(ids.map(id => meta.layers[id - 1].name), ['body', '*same', 'cloth', 'highlight', '!pin', '*b', '!belt'])
+  }
+})
+
+test('ambiguous, empty, facial, flipped and cross-clipped choices keep the original frames', () => {
+  const pair = group('服', 'A', 'B')
+  for (const invalid of [
+    group('服', 'A', 'A'), group('服', 'A', 'B\t'), group('服', 'A', 'あ'.repeat(90)),
+    group('服', 'A', '目'), group('服:flipx', 'A', 'B'), group('衣装一覧', 'A', 'B'),
+    { name: '頭_上向き', children: [pair] }, { name: 'draft', hidden: true, children: [pair] },
+    { name: '服', children: [raster('*A'), { name: '*B', hidden: true, children: [raster('empty', true)] }] },
+    { name: '服', children: [raster('*A'), { ...raster('*B', true), clipping: true }] },
+    { name: '服', children: [group('A', 'a'), group('B', 'b')] },
+    { name: '服', children: [group('A', 'a'), { ...group('B', 'b'), hidden: true }, raster('extra')] },
+    { name: '服', children: [group('*A', 'a'), { ...group('*B', '口'), hidden: true }] },
+  ]) {
+    const bytes = writePsd({ width: 2, height: 2, children: [raster('body'), invalid] })
+    assert.deepEqual(extractPsdOutfits(readPsdManifest(bytes)), [], invalid.name)
+    assert.deepEqual(decodePsd(bytes, '["服","*B"]').frames, decodePsd(bytes).frames)
+  }
+  const roots = [group('*標準防護具', 'a'), group('*いつもの服', 'b')]
+  assert.deepEqual(extractPsdOutfits(fixture(roots).manifest), [])
+})
+
+test('manifest and decode share PSD limits', () => {
+  const valid = writePsd({ width: 2, height: 2, children: [raster('body')] })
+  for (const read of [readPsdManifest, decodePsd]) {
+    for (const [offset, value] of [[4, 2], [22, 16], [24, 4], [18, 1]]) {
+      const bytes = valid.slice(0)
+      new DataView(bytes).setUint16(offset, value)
+      assert.throws(() => read(bytes))
+    }
+    assert.throws(() => read(valid.slice(0, 25)))
+    assert.throws(() => read(new ArrayBuffer(64 * 1024 * 1024 + 1)))
+  }
+})
+
+test('nested outfits stay inside the outer choice and rig-owned slots cannot be replaced', () => {
+  const children = [{ name: '衣装', children: [
+    { name: '*summer', children: [group('服', 'white', 'blue')] },
+    { name: '*winter', hidden: true, children: [raster('coat')] }
+  ] }]
+  const bytes = writePsd({ width: 2, height: 2, children })
+  const { manifest, frames } = decodePsd(bytes)
+  const choices = extractPsdOutfits(manifest)
+  assert.deepEqual(choices.map(c => c.label), ['summer', 'winter'])
+  const rig = inferPsdRig(manifest)
+  const original = structuredClone(frames)
+  const images = new Map(manifest.layers.map(l => [l.id, true]))
+  rig.eyes.group = choices[0].layerId
+  applyPsdOutfitOverride(manifest, rig, frames, choices[1].id, images)
+  assert.deepEqual(frames, original)
+  rig.eyes.group = null
+  const coat = manifest.layers.find(l => l.name === 'coat')!.id
+  rig.selections.happy.push(coat)
+  applyPsdOutfitOverride(manifest, rig, frames, choices[1].id, images)
+  assert.deepEqual(frames, original)
+  rig.selections.happy.pop()
+  images.delete(coat)
+  applyPsdOutfitOverride(manifest, rig, frames, choices[1].id, images)
+  assert.deepEqual(frames, original)
+})
+
+test('outfit IDs use the byte length of the exact JSON path', () => {
+  const size = new TextEncoder().encode(JSON.stringify(['服', '*'])).length
+  const name = '花'.repeat(80) + 'a'.repeat(256 - size - 240)
+  const bytes = writePsd({ width: 2, height: 2, children: [group('服', 'one', name, name + 'a')] })
+  assert.deepEqual(extractPsdOutfits(readPsdManifest(bytes)).map(c => c.label), ['one', name])
+})
+
+test('disposing PSD aborts the fetch, terminates the worker and closes late bitmaps', async t => {
+  const previous = new Map(['Worker', 'fetch', 'cancelAnimationFrame'].map(key =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+  })
+  const bytes = new ArrayBuffer(32)
+  const events: string[] = []
+  let signal: AbortSignal
+  let worker: Worker
+  Object.assign(globalThis, {
+    cancelAnimationFrame() {},
+    fetch: async (_url: string, init: RequestInit) => {
+      signal = init.signal!
+      return { ok: true, arrayBuffer: async () => bytes }
+    },
+    Worker: class {
+      postMessage(request: unknown, transfer: unknown[]) {
+        worker = this as unknown as Worker
+        assert.deepEqual(request, { bytes, psdOutfit: 'B' })
+        assert.equal(transfer[0], bytes)
+        events.push('start')
+      }
+      terminate() { events.push('terminate') }
+    }
+  })
+  const model = { id: 'test', name: 'test', psd: 'test.psd', files: { 'test.psd': '' }, model3: '', moc: '', textures: [] }
+  const dispose = mountPsdModel({} as HTMLCanvasElement, model, () => ({ sequence: 0 }),
+    e => events.push(e), () => {}, () => true, 'metan', () => 'sad', 'B')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  dispose()
+  assert.equal(signal!.aborted, true)
+  worker!.onmessage!(new MessageEvent('message', { data: {
+    images: new Map([[1, { close: () => events.push('close') }]])
+  } }))
+  assert.deepEqual(events, ['start', 'terminate', 'close'])
+})

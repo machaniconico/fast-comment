@@ -1,3 +1,4 @@
+import type { MascotExpression } from '../../lib/ipc';
 import { recoverContext } from './contextRecovery';
 import { loadCore } from './coreLoader';
 import { assetUrl, type Model } from './contract';
@@ -6,7 +7,7 @@ import type { LayoutInset } from './renderer';
 
 export function mountModel(canvas: HTMLCanvasElement, model: Model, rig: Rig,
   animation: () => Animation, report: (message: string) => void, onLayout?: (inset: LayoutInset) => void,
-  expressionsEnabled = () => true) {
+  expressionsEnabled = () => true, defaultExpression: () => MascotExpression = () => 'neutral') {
   if (!__FC_LIVE2D_FRAMEWORK__) {
     report('CubismWebFramework 未同梱です。pnpm fetch:live2d を実行し、再ビルドしてください。');
     return;
@@ -44,7 +45,7 @@ export function mountModel(canvas: HTMLCanvasElement, model: Model, rig: Rig,
           signal.throwIfAborted();
         }
         signal.throwIfAborted();
-        draw(canvas, moc, images, physics, signal, rig, (now) => mapParameters(animation(), rig, now, expressionsEnabled()), report, onLayout);
+        draw(canvas, moc, images, physics, signal, rig, (now) => mapParameters(animation(), rig, now, expressionsEnabled(), defaultExpression()), report, onLayout);
       } finally {
         for (const image of images) image.close();
       }

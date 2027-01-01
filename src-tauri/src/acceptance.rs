@@ -250,11 +250,12 @@ impl AppHarness {
         let mut windows = self.windows.lock().unwrap();
         for row in &mut windows.rows {
             let id = row.character;
-            let slot = c.mascot.characters[id];
+            let slot = &c.mascot.characters[id];
             if row.update_view(
                 slot.enabled,
                 row.visible && slot.enabled,
                 (slot.always_on_top, slot.flip_x),
+                Some(slot),
                 c.mascot.expressions_enabled,
                 c.live2d.model_ids[id].clone(),
                 false,
@@ -756,6 +757,7 @@ impl AppHarness {
                     r.enabled,
                     visible,
                     (pin, flip),
+                    None,
                     r.expressions_enabled,
                     r.model_id.clone(),
                     false,

@@ -9,16 +9,24 @@ use std::{
 
 pub(super) const SINGLE: u64 = 64 * MIB;
 const TOTAL: u64 = 256 * MIB;
+const PSD_HEADER_LEN: usize = 26;
 const ZIP_UTF8_FLAG: u16 = 1 << 11;
+const AMBIGUOUS_PSD: &str = "PSD が複数あります。個別に選択してください";
+
+struct PsdCandidate {
+    path: PathBuf,
+    size: u64,
+    auxiliary: bool,
+}
 
 #[derive(Default)]
 struct Candidates {
     live: Option<PathBuf>,
-    psds: Vec<PathBuf>,
+    psds: Vec<PsdCandidate>,
 }
 
 impl Candidates {
-    fn add(&mut self, path: PathBuf) -> Result<()> {
+    fn add(&mut self, path: PathBuf, size: u64) -> Result<()> {
         let name = path
             .file_name()
             .unwrap()
@@ -30,7 +38,11 @@ impl Candidates {
                 "モデルが複数あります。展開して個別に選択してください"
             );
         } else if name.ends_with(".psd") {
-            self.psds.push(path);
+            self.psds.push(PsdCandidate {
+                path,
+                size,
+                auxiliary: name.starts_with(['@', '＠']),
+            });
         }
         Ok(())
     }
@@ -39,13 +51,36 @@ impl Candidates {
         if let Some(path) = self.live {
             return Ok(path);
         }
+        match self.psds.len() {
+            0 => anyhow::bail!("model3.json または .psd がありません"),
+            1 => return Ok(self.psds.pop().unwrap().path),
+            _ => {}
+        }
+
         ensure!(
-            self.psds.len() <= 1,
-            "PSD が複数あります。個別に選択してください"
+            self.psds
+                .iter()
+                .all(|candidate| (PSD_HEADER_LEN as u64..=SINGLE).contains(&candidate.size)),
+            AMBIGUOUS_PSD
         );
-        self.psds
-            .pop()
-            .context("model3.json または .psd がありません")
+
+        let mut main = None;
+        let mut largest_auxiliary = 0;
+        for candidate in self.psds {
+            if candidate.auxiliary {
+                largest_auxiliary = largest_auxiliary.max(candidate.size);
+            } else {
+                ensure!(main.replace(candidate).is_none(), AMBIGUOUS_PSD);
+            }
+        }
+        let main = main.context(AMBIGUOUS_PSD)?;
+        ensure!(
+            largest_auxiliary
+                .checked_mul(4)
+                .is_some_and(|minimum| main.size >= minimum),
+            AMBIGUOUS_PSD
+        );
+        Ok(main.path)
     }
 }
 
@@ -67,7 +102,7 @@ fn folder(dir: &Path) -> Result<PathBuf> {
                 ensure!(depth < 16, "フォルダの階層が深すぎます");
                 stack.push((path, depth + 1));
             } else if meta.is_file() {
-                candidates.add(path)?;
+                candidates.add(path, meta.len())?;
             }
         }
     }
@@ -82,7 +117,7 @@ fn parse_psd(name: &str, data: &[u8]) -> Result<manifest::Model> {
     let version = u16::from_be_bytes([data[4], data[5]]);
     ensure!(version != 2, "PSB は未対応です。PSD 形式で保存してください");
     ensure!(
-        version == 1 && data.len() >= 26,
+        version == 1 && data.len() >= PSD_HEADER_LEN,
         "PSD バージョンまたはヘッダが不正です"
     );
     Ok(manifest::Model {
@@ -146,10 +181,11 @@ fn extract(source: &Path, dir: &Path) -> Result<PathBuf> {
         }
         let path = dir.join(name.as_ref());
         let bytes = bounded(entry, limit)?;
-        remaining -= bytes.len() as u64;
+        let size = bytes.len() as u64;
+        remaining -= size;
         fs::create_dir_all(path.parent().unwrap())?;
         fs::File::create_new(&path)?.write_all(&bytes)?;
-        candidates.add(path)?;
+        candidates.add(path, size)?;
     }
     candidates.select()
 }
@@ -361,6 +397,217 @@ pub(super) mod tests {
 
     pub(crate) const PSD: &[u8] = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03";
 
+    fn sized_psd(size: usize) -> Vec<u8> {
+        let mut bytes = PSD.to_vec();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    fn sources(root: &Path, files: &[(&str, &[u8])]) -> Result<[PathBuf; 2]> {
+        let dir = root.join("source");
+        fs::create_dir(&dir)?;
+        for (name, data) in files {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, data)?;
+        }
+        let zip = root.join("source.zip");
+        fs::write(&zip, archive(files))?;
+        Ok([dir, zip])
+    }
+
+    fn assert_registered_psd(root: &Path, source: &Path, name: &str, data: &[u8]) -> Result<()> {
+        let count = manifest::list(root)?.len();
+        let id = register(root, source)?;
+        let mut models = manifest::list(root)?;
+        assert_eq!(models.len(), count + 1);
+        let model = models.pop().unwrap();
+        assert_eq!(model.id, id);
+        assert_eq!(model.kind, manifest::ModelKind::Psd);
+        assert_eq!(model.psd.as_deref(), Some(name));
+        assert_eq!(model.files.len(), 1);
+        assert_eq!(model.files[name], hash(data));
+        let dir = root.join("models").join(id);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read(dir.join(name))?, data);
+        Ok(())
+    }
+
+    fn assert_rejected(root: &Path, source: &Path, expected: &str) -> Result<()> {
+        let count = manifest::list(root)?.len();
+        let error = register(root, source).unwrap_err();
+        assert_eq!(error.to_string(), expected, "{}", source.display());
+        assert_eq!(manifest::list(root)?.len(), count);
+        Ok(())
+    }
+
+    #[test]
+    fn selects_main_psd_at_exactly_four_times_in_either_order() -> Result<()> {
+        let main = sized_psd(104);
+        let mut files = [
+            ("@pack/main.psd", main.as_slice()),
+            ("@arm.psd", PSD),
+            ("parts/＠edit.PSD", PSD),
+        ];
+        for _ in 0..2 {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            for source in sources(root, &files)? {
+                assert_registered_psd(root, &source, "main.psd", &main)?;
+            }
+            let mut candidates = Candidates::default();
+            for (name, data) in files {
+                candidates.add(name.into(), data.len() as u64)?;
+            }
+            assert_eq!(candidates.select()?, Path::new("@pack/main.psd"));
+            files.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selects_mochiko_psd_with_distribution_name_and_sizes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let name = "もち子さん_デフォルメ立ち絵.psd";
+        let main = sized_psd(45_359_614);
+        let auxiliary = sized_psd(1_985_899);
+        for source in sources(root, &[(name, &main), ("＠差分.psd", &auxiliary)])? {
+            assert_registered_psd(root, &source, name, &main)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ambiguous_psds_in_zip_and_folder() -> Result<()> {
+        let near = sized_psd(27);
+        let below = sized_psd(103);
+        let large = sized_psd(104);
+        let larger_auxiliary = sized_psd(27);
+        let cases: &[&[(&str, &[u8])]] = &[
+            &[("a.psd", PSD), ("b.PSD", PSD)],
+            &[("main.psd", &near), ("@arm.psd", PSD)],
+            &[("main.psd", &below), ("@arm.psd", PSD)],
+            &[
+                ("main.psd", &large),
+                ("@arm.psd", PSD),
+                ("＠edit.psd", &larger_auxiliary),
+            ],
+            &[("@main.psd", &large), ("＠edit.PSD", PSD)],
+            &[
+                ("main.psd", &large),
+                ("other@edit.psd", PSD),
+                ("@arm.psd", PSD),
+            ],
+        ];
+        for files in cases {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            for source in sources(root, files)? {
+                assert_rejected(root, &source, AMBIGUOUS_PSD)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selects_a_single_auxiliary_psd_and_ignores_other_extensions() -> Result<()> {
+        for name in ["@arm.psd", "＠edit.PSD"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            for source in sources(root, &[(name, PSD), ("draft.psb", PSD), ("image.png", PSD)])? {
+                assert_registered_psd(root, &source, name, PSD)?;
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for source in sources(root, &[("draft.psb", PSD), ("other.psd.json", PSD)])? {
+            assert_rejected(root, &source, "model3.json または .psd がありません")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_every_psd_candidate_size() -> Result<()> {
+        let main = sized_psd(104);
+        for size in [0, PSD_HEADER_LEN - 1] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            for source in sources(root, &[("main.psd", &main), ("@arm.psd", &PSD[..size])])? {
+                assert_rejected(root, &source, AMBIGUOUS_PSD)?;
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let main = sized_psd(SINGLE as usize);
+        let [dir, zip] = sources(root, &[("main.psd", &main), ("@arm.psd", PSD)])?;
+        for source in [&dir, &zip] {
+            assert_registered_psd(root, source, "main.psd", &main)?;
+        }
+
+        let oversized = sized_psd(SINGLE as usize + 1);
+        fs::write(dir.join("@arm.psd"), &oversized)?;
+        fs::write(
+            &zip,
+            archive(&[("main.psd", PSD), ("@arm.psd", &oversized)]),
+        )?;
+        assert_rejected(root, &dir, AMBIGUOUS_PSD)?;
+        assert_rejected(root, &zip, "ZIP の展開サイズが上限を超えています")?;
+        Ok(())
+    }
+
+    #[test]
+    fn validates_only_the_selected_psd_header() -> Result<()> {
+        let mut main = sized_psd(104);
+        let mut auxiliary = [0; PSD_HEADER_LEN];
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for source in sources(root, &[("main.psd", &main), ("@arm.psd", &auxiliary)])? {
+            assert_registered_psd(root, &source, "main.psd", &main)?;
+        }
+
+        auxiliary.copy_from_slice(PSD);
+        for (signature, version, expected) in [
+            (b"XXXX", 1, "PSD ヘッダが不正です"),
+            (b"8BPS", 2, "PSB は未対応です。PSD 形式で保存してください"),
+            (b"8BPS", 3, "PSD バージョンまたはヘッダが不正です"),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            main[..4].copy_from_slice(signature);
+            main[5] = version;
+            for source in sources(root, &[("main.psd", &main), ("@arm.psd", &auxiliary)])? {
+                assert_rejected(root, &source, expected)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn counts_skipped_zip_entries_toward_total_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let zip = root.join("source.zip");
+        let padding = vec![0; SINGLE as usize];
+        let main = sized_psd(104);
+        let remainder = padding.len() - main.len() - PSD.len();
+        let mut files = [
+            ("ignored1.txt", padding.as_slice()),
+            ("ignored2.txt", padding.as_slice()),
+            ("__MACOSX/ignored.psd", padding.as_slice()),
+            ("._ignored.psd", &padding[..remainder]),
+            ("main.psd", main.as_slice()),
+            ("@arm.psd", PSD),
+        ];
+        fs::write(&zip, archive(&files))?;
+        assert_registered_psd(root, &zip, "main.psd", &main)?;
+        files[3].1 = &padding[..remainder + 1];
+        fs::write(&zip, archive(&files))?;
+        assert_rejected(root, &zip, "ZIP の展開サイズが上限を超えています")?;
+        Ok(())
+    }
+
     #[test]
     fn imports_psd_with_unflagged_cp932_name() -> Result<()> {
         check_unflagged_psd("ABCD.psd", b"\x95\x5c\x8f\xee.psd", "表情.psd")
@@ -434,14 +681,15 @@ pub(super) mod tests {
         fs::write(&zip, archive(&[("a.psd", PSD), ("b.PSD", PSD)]))?;
         assert!(register(root, &zip).is_err());
         let live = br#"{"Version":3,"FileReferences":{"Moc":"a.moc3","Textures":["a.png"]}}"#;
-        let files = [
+        let mut files = vec![
             ("a.model3.json", live.as_slice()),
             ("a.moc3", b"moc"),
             ("a.png", b"png"),
-            ("a.psd", PSD),
+            ("a.psd", b""),
+            ("b.PSD", PSD),
         ];
         fs::write(&zip, archive(&files))?;
-        for (name, data) in files {
+        for (name, data) in &files {
             fs::write(dir.join(name), data)?;
         }
         for source in [&dir, &zip] {
@@ -449,6 +697,34 @@ pub(super) mod tests {
             let model = manifest::list(root)?.pop().unwrap();
             assert_eq!(model.kind, manifest::ModelKind::Live2d);
             assert_eq!(model.files.len(), 3);
+        }
+        files.push(("b.model3.json", live));
+        fs::write(dir.join("b.model3.json"), live)?;
+        fs::write(&zip, archive(&files))?;
+        for source in [&dir, &zip] {
+            assert_rejected(
+                root,
+                source,
+                "モデルが複数あります。展開して個別に選択してください",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_model_descriptor_even_with_selectable_psds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let main = sized_psd(104);
+        for source in sources(
+            root,
+            &[
+                ("a.model3.json", b"{}"),
+                ("main.psd", &main),
+                ("@arm.psd", PSD),
+            ],
+        )? {
+            assert_rejected(root, &source, "model3.json の形式が不正です")?;
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 import { assetUrl, type Model } from '../live2d/contract.ts'
 import { mapParameters, DEFAULT_RIG, type Animation } from '../live2d/paramMapping.ts'
 import type { LayoutInset } from '../live2d/renderer'
-import type { MascotId } from '../../lib/ipc.ts'
+import type { MascotExpression, MascotId } from '../../lib/ipc.ts'
 import type { PsdAssets } from './decode.ts'
 import { createLayerAdapter } from './layerAdapter.ts'
 import { advancePsdMouthStage, createPsdMouthStageTracker } from './rig.ts'
@@ -38,13 +38,14 @@ export function computePsdMotion(idleTimeSeconds: number, speechAmplitude: numbe
   }
 }
 
-export function createPsdAnimation(start: number, random = Math.random, expressionsEnabled = () => true, character?: MascotId) {
+export function createPsdAnimation(start: number, random = Math.random, expressionsEnabled = () => true, character?: MascotId,
+  defaultExpression: () => MascotExpression = () => 'neutral') {
   const mouth = createPsdMouthStageTracker(character === 'yukari')
   let previous = start
   const interval = () => 3000 + 2000 * random()
   let nextBlink = start + interval()
   return (animation: Animation, now: number) => {
-    const { face, mouth: amplitude = 0, nod } = mapParameters(animation, DEFAULT_RIG, now, expressionsEnabled())
+    const { face, mouth: amplitude = 0, nod } = mapParameters(animation, DEFAULT_RIG, now, expressionsEnabled(), defaultExpression())
     const stage = advancePsdMouthStage(mouth, amplitude, now - previous)
     previous = now
     if (now >= nextBlink + 120) nextBlink = now + interval() - 120
@@ -56,7 +57,8 @@ export function createPsdAnimation(start: number, random = Math.random, expressi
 
 export function mountPsdModel(canvas: HTMLCanvasElement, model: Model, getAnimation: () => Animation,
   onError: (message: string) => void, onResizeInset: (inset: LayoutInset) => void,
-  expressionsEnabled = () => true, character?: MascotId) {
+  expressionsEnabled = () => true, character?: MascotId,
+  defaultExpression: () => MascotExpression = () => 'neutral', psdOutfit: string | null = null) {
   const controller = new AbortController()
   const { signal } = controller
   let worker: Worker | undefined
@@ -67,6 +69,7 @@ export function mountPsdModel(canvas: HTMLCanvasElement, model: Model, getAnimat
   function dispose() {
     controller.abort()
     worker?.terminate()
+    worker = undefined
     cancelAnimationFrame(raf)
     adapter?.dispose()
     assets?.images.forEach(bitmap => bitmap.close())
@@ -95,7 +98,7 @@ export function mountPsdModel(canvas: HTMLCanvasElement, model: Model, getAnimat
       if (signal.aborted) return dispose()
       try {
         adapter = createLayerAdapter(canvas, data, onResizeInset)
-        const sample = createPsdAnimation(performance.now(), Math.random, expressionsEnabled, character)
+        const sample = createPsdAnimation(performance.now(), Math.random, expressionsEnabled, character, defaultExpression)
         function draw(now: number) {
           if (!adapter) return
           try {
@@ -107,7 +110,7 @@ export function mountPsdModel(canvas: HTMLCanvasElement, model: Model, getAnimat
         raf = requestAnimationFrame(draw)
       } catch (error) { fail(error) }
     }
-    worker.postMessage(bytes, [bytes])
+    worker.postMessage({ bytes, psdOutfit }, [bytes])
   }
   void start().catch(fail)
   return dispose

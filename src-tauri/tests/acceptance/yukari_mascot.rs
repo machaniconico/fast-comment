@@ -20,7 +20,7 @@ pub(super) const ORDER: [&str; 8] = [
 ];
 
 fn default_row() -> Value {
-    json!({"enabled":false,"showOnStartup":false,"alwaysOnTop":true,"flipX":false})
+    json!({"enabled":false,"showOnStartup":false,"alwaysOnTop":true,"flipX":false,"defaultExpression":"neutral"})
 }
 
 #[tokio::test]
@@ -96,10 +96,9 @@ async fn multi_mascot_config_keeps_three_slot_files_and_adds_default_yukari() {
     let cfg = get(&reopened).await["config"].clone();
     assert_eq!(cfg, saved["config"]);
     for id in &CHARACTERS[..3] {
-        assert_eq!(
-            cfg["mascot"]["characters"][*id],
-            old["mascot"]["characters"][*id]
-        );
+        let mut expected = old["mascot"]["characters"][*id].clone();
+        expected["defaultExpression"] = json!("neutral");
+        assert_eq!(cfg["mascot"]["characters"][*id], expected);
         assert_eq!(
             cfg["live2d"]["modelIds"][*id],
             old["live2d"]["modelIds"][*id]

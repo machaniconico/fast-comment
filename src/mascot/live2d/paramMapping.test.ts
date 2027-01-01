@@ -162,3 +162,28 @@ test('disabling expressions neutralizes active faces but preserves speech and mo
     else assert.equal(enabled.face, value);
   }
 });
+
+test('base expression is sampled each frame without blending it into a reaction', () => {
+  const smile: Parameter[] = [{ id: 'Smile', value: 1, blend: 'add' }];
+  const rig = { ...DEFAULT_RIG, expressions: { exp_smile: smile } };
+  assert.deepEqual(mapParameters(empty, rig, 0, true, 'happy').expression, smile);
+  const worried = mapParameters(empty, rig, 0, true, 'worried');
+  assert.equal(worried.weight, 1);
+  assert.deepEqual(worried.expression.map(p => p.id).sort(),
+    ['ParamBrowLForm', 'ParamBrowLY', 'ParamBrowRForm', 'ParamBrowRY']);
+  assert.ok(worried.expression.every(p => p.value < 0));
+  const reacting = acceptFrame(empty, frame({ reactions: ['happy'] }), 1, 0);
+  assert.equal(mapParameters(reacting, rig, 0, true, 'sad').face, 'sad');
+  for (const time of [45, 965]) {
+    const sample = mapParameters(reacting, rig, time, true, 'worried');
+    assert.equal(sample.weight, 0.5);
+    assert.deepEqual(sample.expression, smile);
+  }
+  assert.equal(mapParameters(reacting, rig, 1100, true, 'shy').face, 'shy');
+  const nod = acceptFrame(empty, frame({ reactions: ['nod'] }), 1, 1790);
+  const on = mapParameters(nod, rig, 2000, true, 'thinking');
+  assert.equal(on.nod, -13);
+  assert.equal(on.face, 'thinking');
+  assert.deepEqual(mapParameters(nod, rig, 2000, false, 'thinking'),
+    { ...on, weight: 0, face: undefined, expression: [] });
+});

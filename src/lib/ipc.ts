@@ -518,11 +518,14 @@ export function takeStartupRestoreFailure(): Promise<RestoreFailureNotice | null
   return invoke<RestoreFailureNotice>('take_startup_restore_failure');
 }
 
+export type MascotExpression = import('../mascot/psd/expressions').PsdExpression;
 export type MascotId = typeof import('./ttsEngines').characters[number]['id'];
 
 import type { Engine } from './ttsEngines';
 
 export interface MascotSlotConfig {
+  defaultExpression: MascotExpression;
+  psdOutfit?: string | null;
   ttsBackend?: Engine | null;
   assistantSeikaCid?: number | null;
   enabled: boolean;
@@ -544,6 +547,8 @@ export interface Live2dConfig {
 }
 
 export interface MascotSnapshot {
+  defaultExpression: MascotExpression;
+  psdOutfit: string | null;
   character: MascotId;
   enabled: boolean;
   visible: boolean;
