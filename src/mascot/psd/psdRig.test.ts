@@ -542,7 +542,7 @@ test('PSD reads the latest base without restarting blink or speech clocks', () =
   assert.equal(sample(state, 3000).key, 'shy:2:true')
   enabled = false
   const nod = acceptFrame(state, { sequence: 2, generation: 1, reactions: ['happy'] }, 1, 3001, false)
-  assert.equal(sample(nod, 3010).key, 'neutral:2:true')
+  assert.equal(sample(nod, 3010).key, 'shy:2:true')
   enabled = true
   assert.equal(sample(nod, 3020).key, 'shy:2:true')
 })

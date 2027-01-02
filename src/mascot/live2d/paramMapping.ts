@@ -150,7 +150,7 @@ export function mapParameters(state: Animation, rig: Rig, now: number, expressio
   const face = reaction?.value;
   const reactionWeight = expressionsEnabled && face && face !== 'nod' && age < EXPRESSION_MS
     ? Math.min(unit(age / 90), unit((EXPRESSION_MS - age) / 270)) : 0;
-  const base = expressionsEnabled && defaultExpression !== 'neutral' ? defaultExpression : undefined;
+  const base = defaultExpression !== 'neutral' ? defaultExpression : undefined;
   const active = face !== 'nod' && reactionWeight > 0 ? face : base;
   const seconds = now / 1000;
 

@@ -416,16 +416,12 @@
             </label>
             <label>デフォルト表情
               <select id={'default-expression-' + id}
-                aria-describedby={config.expressionsEnabled ? undefined : 'expression-note-' + id}
                 value={slot.defaultExpression ?? 'neutral'}
                 onchange={event => { slot.defaultExpression = event.currentTarget.value as MascotExpression; }}>
                 {#each PSD_EXPRESSIONS as expression (expression)}
                   <option value={expression}>{expressionNames[expression]}</option>
                 {/each}
               </select>
-              {#if !config.expressionsEnabled}
-                <span id={'expression-note-' + id}>適用には「表情の変化を有効にする」が必要です。</span>
-              {/if}
             </label>
             <div class="outfit-field">
               <label>服装

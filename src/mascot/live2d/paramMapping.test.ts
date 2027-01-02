@@ -184,6 +184,10 @@ test('base expression is sampled each frame without blending it into a reaction'
   const on = mapParameters(nod, rig, 2000, true, 'thinking');
   assert.equal(on.nod, -13);
   assert.equal(on.face, 'thinking');
-  assert.deepEqual(mapParameters(nod, rig, 2000, false, 'thinking'),
-    { ...on, weight: 0, face: undefined, expression: [] });
+  assert.deepEqual(mapParameters(nod, rig, 2000, false, 'thinking'), on);
+  const offReaction = mapParameters(reacting, rig, 100, false, 'sad');
+  assert.equal(offReaction.face, 'sad');
+  assert.equal(offReaction.weight, 1);
+  assert.deepEqual(offReaction.expression.map(p => p.id).sort(),
+    ['ParamBrowLForm', 'ParamBrowRForm']);
 });
