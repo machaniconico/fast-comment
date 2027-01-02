@@ -2516,7 +2516,7 @@ test('mascot PSD details cache shared outfits and preview and save only the edit
     assert.equal(await expression.inputValue(), 'neutral');
     assert.deepEqual(await expression.locator('option').allTextContents(),
       ['通常', '喜び', '考え中', '笑い', '驚き', '悲しみ', '困り', '怒り', '照れ']);
-    await row('zundamon').getByText(/適用には.*表情の変化を有効にする/).waitFor();
+    assert.equal(await row('zundamon').getByText(/適用には.*表情の変化を有効にする/).count(), 0);
     await expression.selectOption('shy');
     await outfit('zundamon').selectOption(winter);
     await page.evaluate(() => mock.flushPreview());
